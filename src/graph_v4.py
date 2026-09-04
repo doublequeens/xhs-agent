@@ -35,9 +35,9 @@ from src.evaluation.v4_campaign import (
     _sha256_bytes,
     _validate_source_contract,
 )
-from src.graph import DEFAULT_CHECKPOINT_PATH, _create_checkpointer
 from src.schemas.v4.agent_state import AgentStateV4
 from src.schemas.v4.revision import VisualExecutionInterrupted
+from src.visual_runtime.checkpointing import DEFAULT_CHECKPOINT_PATH, _create_checkpointer
 
 import src.nodes as nodes
 from src.nodes.v4 import assets as v4assets

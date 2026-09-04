@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -22,6 +24,34 @@ def graph_signature(graph) -> dict:
             for edge in model.edges
         ),
     }
+
+
+def test_v4_graph_import_isolated_from_v3_graph_in_a_fresh_process():
+    """A campaign graph module must load even when the v3 graph is forbidden."""
+
+    source = """
+import builtins
+import sys
+
+real_import = builtins.__import__
+
+def guarded_import(name, *args, **kwargs):
+    if name == 'src.graph' or name.startswith('src.graph.'):
+        raise AssertionError('src.graph must not be imported by graph_v4')
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = guarded_import
+import src.graph_v4
+assert 'src.graph' not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", source],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_extracting_common_graph_keeps_v3_node_and_edge_snapshot():
