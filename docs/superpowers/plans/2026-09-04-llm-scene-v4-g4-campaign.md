@@ -646,7 +646,7 @@ def test_freeze_baseline_copies_source_and_every_page_with_hashes(v3_source, tmp
 
 def test_campaign_loader_uses_frozen_case_after_checkpoint_is_unavailable(frozen_case, monkeypatch):
     monkeypatch.setattr("src.graph.create_graph", lambda *args, **kwargs: pytest.fail("v3 graph loaded"))
-    assert read_verified_source_contract(frozen_case)["title"] == frozen_case.expected_title
+    assert read_verified_source_contract(frozen_case)["title"] == "冻结标题"
 ```
 
 - [ ] **Step 2: Run baseline tests and verify the module is absent**
