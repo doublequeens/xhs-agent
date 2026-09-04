@@ -26,7 +26,7 @@ def shadow_writer_node(
     bundle = export_v4_shadow_bundle(
         state,
         shadow_root=SHADOW_ROOT if shadow_root is None else shadow_root,
-        source_run_id=source_run_id,
+        source_run_id=source_run_id or state.get("source_run_id"),
     )
     return {
         "current_node": "SHADOW_ARTIFACT_WRITER",

@@ -81,6 +81,37 @@ def test_v4_graph_keeps_every_shared_content_chain_node():
     assert "assembler->content_atomizer" in v4_edges
 
 
+def test_v4_graph_defaults_to_domain_router(monkeypatch):
+    """Production v4 keeps the frozen shared-content entry unless explicitly changed."""
+
+    import src.nodes as nodes
+    from src.graph_v4 import create_graph_v4
+
+    class EntryReached(RuntimeError):
+        pass
+
+    calls: list[str] = []
+
+    def domain_router(_state):
+        calls.append("domain_router")
+        raise EntryReached("domain_router")
+
+    monkeypatch.setattr(nodes, "domain_router_node", domain_router)
+    graph = create_graph_v4(checkpointer=InMemorySaver())
+    with pytest.raises(EntryReached, match="domain_router"):
+        graph.invoke({}, {"configurable": {"thread_id": "default-entry"}})
+    assert calls == ["domain_router"]
+
+
+def test_v4_graph_rejects_an_unknown_entry_point():
+    """A misspelled campaign mode cannot silently start the production graph."""
+
+    from src.graph_v4 import create_graph_v4
+
+    with pytest.raises(ValueError, match="unsupported v4 graph entry point"):
+        create_graph_v4(checkpointer=InMemorySaver(), entry_point="assembler")
+
+
 def test_v4_visual_routing_is_not_shared_with_v3():
     """No v3 visual-route function may steer the v4 graph."""
 

@@ -22,12 +22,19 @@ integration tests may monkeypatch any node before ``create_graph_v4``.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from langgraph.graph import END, StateGraph
 
 from src.editorial_carousel.graph_common import add_content_chain
+from src.evaluation.v4_campaign import (
+    CampaignCaseV4,
+    _regular_file_below,
+    _sha256_bytes,
+    _validate_source_contract,
+)
 from src.graph import DEFAULT_CHECKPOINT_PATH, _create_checkpointer
 from src.schemas.v4.agent_state import AgentStateV4
 from src.schemas.v4.revision import VisualExecutionInterrupted
@@ -179,12 +186,52 @@ def route_after_final_guard_v4(state: Mapping[str, Any]) -> str:
     raise ValueError("v4 final guard route requires an exact run mode")
 
 
-def create_graph_v4(checkpointer=None, checkpoint_path=DEFAULT_CHECKPOINT_PATH):
+def _read_verified_source_contract(case: CampaignCaseV4) -> dict[str, Any]:
+    """Load one path-safe, hash-bound campaign source at the v4 boundary."""
+
+    case.validate_integrity()
+    _, source_bytes = _regular_file_below(
+        case.source_contract_path,
+        root=case.baseline_bundle_path,
+        label="source contract",
+    )
+    if _sha256_bytes(source_bytes) != case.source_contract_sha256:
+        raise ValueError("source contract sha256 does not match campaign case")
+    _validate_source_contract(case, source_bytes)
+    return json.loads(source_bytes.decode("utf-8"))
+
+
+def build_campaign_initial_state(
+    case: CampaignCaseV4, *, thread_id: str
+) -> dict[str, Any]:
+    """Seed a v4-only shadow run from a verified, frozen campaign source."""
+
+    package = _read_verified_source_contract(case)
+    return {
+        "run_id": thread_id,
+        "run_mode": "shadow",
+        "source_run_id": case.case_id,
+        "candidate_id": "candidate-1",
+        "revision_id": "revision-1",
+        "revision": 1,
+        "publish_package": package,
+        "current_node": None,
+    }
+
+
+def create_graph_v4(
+    checkpointer=None,
+    checkpoint_path=DEFAULT_CHECKPOINT_PATH,
+    *,
+    entry_point: Literal["domain_router", "content_atomizer"] = "domain_router",
+):
     """Build the ``llm_scene_v4`` workflow with v4-only visual routing."""
 
+    if entry_point not in {"domain_router", "content_atomizer"}:
+        raise ValueError(f"unsupported v4 graph entry point: {entry_point}")
     builder = StateGraph(AgentStateV4)
     # Shared content chain (domain routing through assembler), identical to v3.
-    add_content_chain(builder)
+    add_content_chain(builder, set_entry_point=entry_point == "domain_router")
 
     # --- v4 visual production nodes ---
     builder.add_node("content_atomizer", v4content.content_atomizer_node)
@@ -216,6 +263,9 @@ def create_graph_v4(checkpointer=None, checkpoint_path=DEFAULT_CHECKPOINT_PATH):
     # an isolated evaluation bundle and never reaches content_writer.
     builder.add_node("content_writer", nodes.content_writer_node)
     builder.add_node("shadow_artifact_writer", v4shadow_writer.shadow_writer_node)
+
+    if entry_point == "content_atomizer":
+        builder.set_entry_point("content_atomizer")
 
     # --- v4 visual production chain ---
     builder.add_edge("assembler", "content_atomizer")
@@ -294,6 +344,7 @@ def create_graph_v4(checkpointer=None, checkpoint_path=DEFAULT_CHECKPOINT_PATH):
 
 __all__ = [
     "VisualExecutionInterrupted",
+    "build_campaign_initial_state",
     "create_graph_v4",
     "route_after_asset_resolver_v4",
     "route_after_design_qa_v4",
