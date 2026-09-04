@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 
@@ -38,6 +39,26 @@ def honest_critic(manifest: dict) -> list[dict]:
         for page in case["pages"]
     }
     return [dict(run), dict(run)]
+
+
+class DuplicateKeyMapping(Mapping[str, bool]):
+    """Mapping-shaped critic payload that exposes one key twice while iterating."""
+
+    def __init__(self, values: Mapping[str, bool], duplicate_key: str) -> None:
+        self._values = dict(values)
+        self._duplicate_key = duplicate_key
+
+    def __getitem__(self, key: str) -> bool:
+        return self._values[key]
+
+    def __iter__(self):
+        for key in self._values:
+            yield key
+            if key == self._duplicate_key:
+                yield key
+
+    def __len__(self) -> int:
+        return len(self._values) + 1
 
 
 def test_calibration_counts_same_page_id_in_different_cases_separately():
@@ -82,6 +103,51 @@ def test_duplicate_manifest_page_identity_is_rejected():
     manifest["cases"][0]["pages"].append(duplicate)
     with pytest.raises(ValueError, match="duplicate"):
         evaluate_calibration(manifest, honest_critic(manifest))
+
+
+def test_duplicate_critic_identity_is_rejected():
+    manifest = quality_manifest()
+    run = honest_critic(manifest)[0]
+    duplicate_key = next(iter(run))
+    duplicate_run = DuplicateKeyMapping(run, duplicate_key)
+    with pytest.raises(ValueError, match="duplicate"):
+        evaluate_calibration(manifest, [duplicate_run, run])
+
+
+def test_unqualified_human_regression_identity_is_rejected():
+    manifest = quality_manifest()
+    with pytest.raises(ValueError, match="case-qualified"):
+        evaluate_calibration(
+            manifest,
+            honest_critic(manifest),
+            human_regressions=("page-2",),
+        )
+
+
+def test_unknown_human_regression_identity_is_rejected():
+    manifest = quality_manifest()
+    with pytest.raises(ValueError, match="unknown"):
+        evaluate_calibration(
+            manifest,
+            honest_critic(manifest),
+            human_regressions=("beauty-20260805:page-99",),
+        )
+
+
+def test_duplicate_human_regression_identity_is_rejected():
+    manifest = quality_manifest()
+    negative_id = next(
+        campaign_page_key(case["case_id"], page["page_id"])
+        for case in manifest["cases"]
+        for page in case["pages"]
+        if page["label"] == "negative"
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        evaluate_calibration(
+            manifest,
+            honest_critic(manifest),
+            human_regressions=(negative_id, negative_id),
+        )
 
 
 def test_release_gate_rejects_known_negative_false_passes():

@@ -114,6 +114,42 @@ def _validate_critic_run_keys(
         )
 
 
+def _validate_human_regression_keys(
+    human_regressions: Sequence[str], expected_keys: set[str]
+) -> tuple[str, ...]:
+    regression_keys = tuple(human_regressions)
+    seen: set[str] = set()
+    duplicate_keys: list[str] = []
+    for key in regression_keys:
+        if key in seen:
+            duplicate_keys.append(key)
+        seen.add(key)
+    if duplicate_keys:
+        raise ValueError(
+            f"human regressions contain duplicate case-qualified page identities: "
+            f"{sorted(set(duplicate_keys))[:3]}"
+        )
+
+    unqualified = tuple(
+        key
+        for key in regression_keys
+        if not isinstance(key, str) or ":" not in key
+    )
+    if unqualified:
+        raise ValueError(
+            f"human regression keys must be case-qualified (case_id:page_id): "
+            f"{list(unqualified[:3])}"
+        )
+
+    unknown = set(regression_keys) - expected_keys
+    if unknown:
+        raise ValueError(
+            f"human regression keys are unknown to the manifest: "
+            f"{sorted(unknown)[:3]}"
+        )
+    return regression_keys
+
+
 def evaluate_calibration(
     manifest: Mapping[str, Any],
     critic_runs: Sequence[Mapping[str, bool]],
@@ -128,10 +164,11 @@ def evaluate_calibration(
     all_pages = set(page_labels)
     for run in critic_runs:
         _validate_critic_run_keys(run, all_pages)
+    regression_keys = _validate_human_regression_keys(human_regressions, all_pages)
 
     missed = tuple(p for p in positives if not _final_decision(critic_runs, p))
     false_passed = tuple(p for p in negatives if _final_decision(critic_runs, p))
-    regressions = tuple(p for p in human_regressions if p in false_passed)
+    regressions = tuple(p for p in regression_keys if p in false_passed)
     unstable = tuple(
         sorted(
             page
