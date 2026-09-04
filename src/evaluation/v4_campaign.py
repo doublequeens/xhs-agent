@@ -277,19 +277,16 @@ class BlindVariantIdentityV4(_FrozenCampaignModel):
 
 
 class AttemptEvidenceV4(_FrozenCampaignModel):
-    """One append-only projected v4 request attempt used by the release gate."""
+    """Hash-bound reference to one durable Attempt Ledger projection."""
 
     attempt_id: StrictStr = Field(min_length=1)
-    run_id: StrictStr = Field(min_length=1)
-    candidate_id: StrictStr = Field(min_length=1)
-    status: StrictStr = Field(min_length=1)
-    latency_ms: StrictInt = Field(ge=0)
+    projection_sha256: StrictStr
     canonical_sha256: StrictStr
 
-    @field_validator("canonical_sha256")
+    @field_validator("projection_sha256", "canonical_sha256")
     @classmethod
-    def validate_hash_shape(cls, value: str) -> str:
-        return _validate_sha256(value, "canonical_sha256")
+    def validate_hash_shape(cls, value: str, info) -> str:
+        return _validate_sha256(value, info.field_name)
 
     @model_validator(mode="after")
     def validate_attempt_hash(self) -> "AttemptEvidenceV4":
@@ -313,7 +310,6 @@ class CampaignCaseEvidenceV4(_FrozenCampaignModel):
     candidate_id: StrictStr = Field(min_length=1)
     v4_pages: tuple[BaselinePageV4, ...] = Field(min_length=1)
     attempts: tuple[AttemptEvidenceV4, ...]
-    aesthetic_revision_count: StrictInt = Field(ge=0)
     decision: BlindDecisionV4 | None = None
     blind_variant_identity: BlindVariantIdentityV4 | None = None
     critical_regression_page_keys: tuple[StrictStr, ...] = ()

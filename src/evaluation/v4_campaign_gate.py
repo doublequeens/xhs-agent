@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
 
-from src.schemas.v4.runtime import ATTEMPT_TERMINAL_STATUSES
+from src.schemas.v4.runtime import (
+    ATTEMPT_TERMINAL_STATUSES,
+    AttemptProjection,
+    AttemptStarted,
+    canonical_json,
+)
+from src.visual_runtime.attempt_ledger import AttemptLedger
 
 from .v4_campaign import (
     CampaignEvidenceV4,
@@ -74,12 +81,70 @@ def _trusted_thresholds(
     return CampaignThresholdsV4.model_validate(trusted["campaign"])
 
 
+def _projection_sha256(attempt_ledger: AttemptLedger, attempt_id: str) -> str:
+    projection = attempt_ledger.projection(attempt_id)
+    return hashlib.sha256(
+        canonical_json(projection.model_dump(mode="json")).encode("utf-8")
+    ).hexdigest()
+
+
+def _revision_count(
+    projections: list[AttemptProjection], case_id: str
+) -> tuple[int, tuple[str, ...]]:
+    """Validate one candidate's revision lineage and count non-root revisions."""
+
+    parents: dict[str, str | None] = {}
+    failures: list[str] = []
+    for projection in projections:
+        existing_parent = parents.setdefault(
+            projection.revision_id, projection.parent_revision_id
+        )
+        if existing_parent != projection.parent_revision_id:
+            failures.append(
+                f"case {case_id} revision {projection.revision_id} has conflicting parents"
+            )
+    roots = [revision_id for revision_id, parent in parents.items() if parent is None]
+    if len(roots) != 1:
+        failures.append(
+            f"case {case_id} revision lineage requires exactly one root; found {len(roots)}"
+        )
+    for revision_id, parent in parents.items():
+        if parent is not None and parent not in parents:
+            failures.append(
+                f"case {case_id} revision {revision_id} references unknown parent {parent}"
+            )
+        if parent == revision_id:
+            failures.append(f"case {case_id} revision {revision_id} is self-parented")
+    for revision_id in parents:
+        visited: set[str] = set()
+        current = revision_id
+        while current in parents and current not in visited:
+            visited.add(current)
+            parent = parents[current]
+            if parent is None:
+                break
+            current = parent
+        else:
+            failures.append(f"case {case_id} revision lineage contains a cycle at {current}")
+    return max(len(parents) - 1, 0), tuple(failures)
+
+
 def derive_campaign_metrics(
-    manifest: CampaignManifestV4, evidence: CampaignEvidenceV4
+    manifest: CampaignManifestV4,
+    evidence: CampaignEvidenceV4,
+    *,
+    attempt_ledger: AttemptLedger,
 ) -> CampaignMetricsV4:
-    """Revalidate and reduce raw per-case evidence into G4 campaign metrics."""
+    """Revalidate evidence and derive all request metrics from durable ledger events."""
 
     evidence.validate_integrity(manifest)
+    started_by_identity: dict[tuple[str, str], list[AttemptStarted]] = {}
+    for event in attempt_ledger.events():
+        if isinstance(event, AttemptStarted):
+            started_by_identity.setdefault(
+                (event.run_id, event.candidate_id), []
+            ).append(event)
+
     topic_count = len({case.topic_fingerprint for case in manifest.cases})
     v4_page_count = sum(len(case.v4_pages) for case in evidence.cases)
     better_or_equal_count = 0
@@ -99,28 +164,60 @@ def derive_campaign_metrics(
             )
         seen_case_candidates.add(case_identity)
 
-        maximum_attempts = max(maximum_attempts, len(case.attempts))
-        maximum_revisions = max(maximum_revisions, case.aesthetic_revision_count)
-        if not case.attempts:
+        starts = started_by_identity.get(case_identity, [])
+        expected_attempt_ids = {started.attempt_id for started in starts}
+        references = {reference.attempt_id: reference for reference in case.attempts}
+        reference_attempt_ids = set(references)
+        if reference_attempt_ids != expected_attempt_ids:
             integrity_failures.append(
-                f"case {case.case_id} has no terminal attempt evidence"
+                f"case {case.case_id} evidence attempt IDs must exactly match durable ledger starts"
             )
-        for attempt in case.attempts:
-            maximum_request_ms = max(maximum_request_ms, attempt.latency_ms)
-            if attempt.attempt_id in seen_attempt_ids:
+        maximum_attempts = max(maximum_attempts, len(expected_attempt_ids))
+
+        projections = []
+        for started in starts:
+            if started.attempt_id in seen_attempt_ids:
                 integrity_failures.append(
-                    f"attempt {attempt.attempt_id} appears more than once in campaign evidence"
+                    f"attempt {started.attempt_id} appears more than once in campaign evidence"
                 )
-            seen_attempt_ids.add(attempt.attempt_id)
-            if (attempt.run_id, attempt.candidate_id) != case_identity:
+            seen_attempt_ids.add(started.attempt_id)
+            projection = attempt_ledger.projection(started.attempt_id)
+            projections.append(projection)
+            reference = references.get(started.attempt_id)
+            if (
+                reference is not None
+                and reference.projection_sha256
+                != _projection_sha256(attempt_ledger, started.attempt_id)
+            ):
                 integrity_failures.append(
-                    f"attempt {attempt.attempt_id} has unexpected run/candidate identity"
+                    f"attempt {started.attempt_id} projection_sha256 does not match durable ledger projection"
                 )
-            if attempt.status not in ATTEMPT_TERMINAL_STATUSES:
+            if (
+                projection.status not in ATTEMPT_TERMINAL_STATUSES
+                or projection.terminal_sequence is None
+                or (projection.completed_at is None and projection.reconciled_at is None)
+            ):
                 integrity_failures.append(
-                    f"attempt {attempt.attempt_id} lacks known terminal cleanup evidence "
-                    f"(status={attempt.status})"
+                    f"attempt {started.attempt_id} lacks an acceptable durable terminal event "
+                    f"(status={projection.status})"
                 )
+                continue
+            if projection.completed_at is None:
+                integrity_failures.append(
+                    f"attempt {started.attempt_id} has no completed_at timestamp for elapsed-time evaluation"
+                )
+                continue
+            wall_elapsed_ms = (
+                projection.completed_at - projection.started_at
+            ).total_seconds() * 1000
+            maximum_request_ms = max(
+                maximum_request_ms,
+                math.ceil(max(projection.latency_ms or 0, wall_elapsed_ms)),
+            )
+
+        revision_count, revision_failures = _revision_count(projections, case.case_id)
+        maximum_revisions = max(maximum_revisions, revision_count)
+        integrity_failures.extend(revision_failures)
 
         critical_regressions.extend(case.critical_regression_page_keys)
         if case.decision is not None:
@@ -162,11 +259,15 @@ def evaluate_release_gate(
     quality_manifest: Mapping[str, Any],
     campaign_manifest: CampaignManifestV4,
     evidence: CampaignEvidenceV4,
+    *,
+    attempt_ledger: AttemptLedger,
 ) -> ReleaseGateResult:
     """Evaluate fixed G4 thresholds without accepting aggregate overrides."""
 
     thresholds = _trusted_thresholds(quality_manifest, campaign_manifest)
-    metrics = derive_campaign_metrics(campaign_manifest, evidence)
+    metrics = derive_campaign_metrics(
+        campaign_manifest, evidence, attempt_ledger=attempt_ledger
+    )
     reasons = list(metrics.integrity_failures)
     if metrics.topic_count < thresholds.min_topics:
         reasons.append(

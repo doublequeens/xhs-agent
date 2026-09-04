@@ -205,6 +205,21 @@ def test_blind_variant_identity_rejects_stale_hash_after_label_flip():
         changed.validate_integrity()
 
 
+def test_attempt_evidence_is_a_hash_bound_ledger_projection_reference():
+    """Gate evidence cannot self-report a mutable status, latency, or identity."""
+
+    reference = AttemptEvidenceV4.create(
+        {"attempt_id": "attempt-1", "projection_sha256": "a" * 64}
+    )
+
+    assert reference.attempt_id == "attempt-1"
+    assert reference.projection_sha256 == "a" * 64
+    assert not hasattr(reference, "status")
+    assert not hasattr(reference, "latency_ms")
+    assert not hasattr(reference, "run_id")
+    assert not hasattr(reference, "candidate_id")
+
+
 def test_case_evidence_parent_hash_binds_private_variant_identity():
     """Catches replacement of a valid private mapping under a stale case hash."""
 
@@ -214,10 +229,7 @@ def test_case_evidence_parent_hash_binds_private_variant_identity():
     attempt = AttemptEvidenceV4.create(
         {
             "attempt_id": "attempt-1",
-            "run_id": "run-1",
-            "candidate_id": "candidate-1",
-            "status": "SUCCESS",
-            "latency_ms": 1,
+            "projection_sha256": "d" * 64,
         }
     )
     decision = BlindDecisionV4.create(
@@ -238,7 +250,6 @@ def test_case_evidence_parent_hash_binds_private_variant_identity():
             "candidate_id": "candidate-1",
             "v4_pages": [page.model_dump(mode="json")],
             "attempts": [attempt.model_dump(mode="json")],
-            "aesthetic_revision_count": 0,
             "decision": decision.model_dump(mode="json"),
             "blind_variant_identity": identity.model_dump(mode="json"),
         }
@@ -261,10 +272,7 @@ def test_post_review_case_evidence_requires_private_identity_with_decision():
     attempt = AttemptEvidenceV4.create(
         {
             "attempt_id": "attempt-1",
-            "run_id": "run-1",
-            "candidate_id": "candidate-1",
-            "status": "SUCCESS",
-            "latency_ms": 1,
+            "projection_sha256": "d" * 64,
         }
     )
     decision = BlindDecisionV4.create(
@@ -284,7 +292,6 @@ def test_post_review_case_evidence_requires_private_identity_with_decision():
                 "candidate_id": "candidate-1",
                 "v4_pages": [page.model_dump(mode="json")],
                 "attempts": [attempt.model_dump(mode="json")],
-                "aesthetic_revision_count": 0,
                 "decision": decision.model_dump(mode="json"),
             }
         )
@@ -445,10 +452,7 @@ def test_case_evidence_rejects_unknown_or_malformed_critical_page_keys():
     attempt = AttemptEvidenceV4.create(
         {
             "attempt_id": "attempt-1",
-            "run_id": "run-1",
-            "candidate_id": "candidate-1",
-            "status": "SUCCESS",
-            "latency_ms": 1,
+            "projection_sha256": "d" * 64,
         }
     )
     payload = {
@@ -458,7 +462,6 @@ def test_case_evidence_rejects_unknown_or_malformed_critical_page_keys():
         "candidate_id": "candidate-1",
         "v4_pages": [page.model_dump(mode="json")],
         "attempts": [attempt.model_dump(mode="json")],
-        "aesthetic_revision_count": 0,
     }
     for key in ("case-01:", "case-01:page-1:extra", "case-01:unknown"):
         with pytest.raises(ValueError, match="case-qualified"):
@@ -485,10 +488,7 @@ def test_campaign_evidence_rechecks_nested_decision_hashes_after_model_copy(tmp_
         attempt = AttemptEvidenceV4.create(
             {
                 "attempt_id": f"attempt-{case.case_id}",
-                "run_id": f"run-{case.case_id}",
-                "candidate_id": f"candidate-{case.case_id}",
-                "status": "SUCCESS",
-                "latency_ms": 123,
+                "projection_sha256": "d" * 64,
             }
         )
         cases.append(
@@ -500,7 +500,6 @@ def test_campaign_evidence_rechecks_nested_decision_hashes_after_model_copy(tmp_
                     "candidate_id": f"candidate-{case.case_id}",
                     "v4_pages": [case.baseline_pages[0].model_dump(mode="json")],
                     "attempts": [attempt.model_dump(mode="json")],
-                    "aesthetic_revision_count": 0,
                     "decision": decision.model_dump(mode="json"),
                     "blind_variant_identity": identity.model_dump(mode="json"),
                 }
