@@ -4,6 +4,7 @@ from .v4_campaign import (
     AttemptEvidenceV4,
     BaselinePageV4,
     BlindDecisionV4,
+    BlindVariantIdentityV4,
     CampaignCaseEvidenceV4,
     CampaignCaseV4,
     CampaignEvidenceV4,
@@ -13,10 +14,15 @@ from .v4_campaign import (
 )
 from .v4_calibration import (
     CalibrationResult,
-    ReleaseGateResult,
     evaluate_calibration,
-    evaluate_release_gate,
     load_quality_manifest,
+)
+from .v4_campaign_gate import (
+    CampaignMetricsV4,
+    CampaignThresholdsV4,
+    ReleaseGateResult,
+    derive_campaign_metrics,
+    evaluate_release_gate,
 )
 from .v4_comparison import (
     BlindComparisonReport,
@@ -31,17 +37,21 @@ __all__ = [
     "BaselinePageV4",
     "BlindComparisonReport",
     "BlindDecisionV4",
+    "BlindVariantIdentityV4",
     "CalibrationResult",
     "CampaignCaseEvidenceV4",
     "CampaignCaseV4",
     "CampaignEvidenceV4",
+    "CampaignMetricsV4",
     "CampaignManifestV4",
+    "CampaignThresholdsV4",
     "ReleaseGateResult",
     "VariantBundle",
     "VariantPage",
     "build_blind_report",
     "campaign_page_key",
     "compose_contact_sheets",
+    "derive_campaign_metrics",
     "evaluate_calibration",
     "evaluate_release_gate",
     "load_quality_manifest",

@@ -1,4 +1,4 @@
-"""Critic calibration and the predeclared G4 release gate.
+"""Critic calibration over the immutable G4 quality-manifest corpus.
 
 The calibration gate runs a critic (repeatedly) over the immutable
 quality-manifest corpus and requires:
@@ -10,8 +10,9 @@ quality-manifest corpus and requires:
   unpublishable that the critic waved through);
 - stable repeated final decisions per page across runs.
 
-The release gate additionally aggregates the predeclared campaign
-thresholds declared in the manifest's ``campaign`` section.
+Campaign evidence and G4 release thresholds are evaluated independently in
+``v4_campaign_gate``.  A later composition step is responsible for combining
+the two gates only after blind decisions have been locked.
 """
 
 from __future__ import annotations
@@ -32,13 +33,6 @@ class CalibrationResult:
     false_passed_negative_pages: tuple[str, ...]
     critical_regressions: tuple[str, ...]
     unstable_pages: tuple[str, ...]
-    reasons: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class ReleaseGateResult:
-    gate_passed: bool
-    calibration: CalibrationResult
     reasons: tuple[str, ...]
 
 
@@ -193,58 +187,5 @@ def evaluate_calibration(
         false_passed_negative_pages=false_passed,
         critical_regressions=regressions,
         unstable_pages=unstable,
-        reasons=tuple(reasons),
-    )
-
-
-def evaluate_release_gate(
-    manifest: Mapping[str, Any],
-    critic_runs: Sequence[Mapping[str, bool]],
-    *,
-    better_or_equal_ratio: float,
-    topics: int,
-    pages: int,
-    max_attempts_per_candidate: int,
-    max_request_ms: int,
-    max_aesthetic_revisions: int = 0,
-    human_regressions: Sequence[str] = (),
-) -> ReleaseGateResult:
-    campaign = manifest.get("campaign", {})
-    thresholds = {
-        "min_topics": int(campaign.get("min_topics", 10)),
-        "min_pages": int(campaign.get("min_pages", 75)),
-        "min_better_or_equal_ratio": float(campaign.get("min_better_or_equal_ratio", 0.80)),
-        "max_attempts_per_candidate": int(campaign.get("max_attempts_per_candidate", 14)),
-        "max_aesthetic_revisions": int(campaign.get("max_aesthetic_revisions", 2)),
-        "max_request_ms": int(campaign.get("max_request_ms", 60_000)),
-    }
-    calibration = evaluate_calibration(manifest, critic_runs, human_regressions=human_regressions)
-    reasons = list(calibration.reasons)
-    if topics < thresholds["min_topics"]:
-        reasons.append(f"campaign covered {topics} topics; requires {thresholds['min_topics']}")
-    if pages < thresholds["min_pages"]:
-        reasons.append(f"campaign covered {pages} pages; requires {thresholds['min_pages']}")
-    if better_or_equal_ratio < thresholds["min_better_or_equal_ratio"]:
-        reasons.append(
-            f"better-or-equal ratio {better_or_equal_ratio:.3f} below the predeclared "
-            f"{thresholds['min_better_or_equal_ratio']:.2f}"
-        )
-    if max_attempts_per_candidate > thresholds["max_attempts_per_candidate"]:
-        reasons.append(
-            f"candidate used {max_attempts_per_candidate} attempts; "
-            f"budget is {thresholds['max_attempts_per_candidate']}"
-        )
-    if max_aesthetic_revisions > thresholds["max_aesthetic_revisions"]:
-        reasons.append(
-            f"candidate consumed {max_aesthetic_revisions} aesthetic revisions; "
-            f"budget is {thresholds['max_aesthetic_revisions']}"
-        )
-    if max_request_ms > thresholds["max_request_ms"]:
-        reasons.append(
-            f"request took {max_request_ms}ms; deadline budget is {thresholds['max_request_ms']}ms"
-        )
-    return ReleaseGateResult(
-        gate_passed=not reasons,
-        calibration=calibration,
         reasons=tuple(reasons),
     )

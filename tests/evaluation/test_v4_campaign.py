@@ -12,6 +12,7 @@ from src.evaluation.v4_campaign import (
     AttemptEvidenceV4,
     BaselinePageV4,
     BlindDecisionV4,
+    BlindVariantIdentityV4,
     CampaignCaseEvidenceV4,
     CampaignEvidenceV4,
     CampaignManifestV4,
@@ -170,6 +171,123 @@ def test_campaign_page_key_is_case_qualified():
     assert campaign_page_key("case-02", "page-1") != "case-01:page-1"
     with pytest.raises(ValueError, match="cannot contain"):
         campaign_page_key("case-01", "case-01:page-1")
+
+
+def test_blind_variant_identity_requires_exact_distinct_v3_v4_labels():
+    """Prevents ambiguous or non-v3/v4 private mappings from entering Gate evidence."""
+
+    identity = BlindVariantIdentityV4.create(
+        {"A": "llm_scene_v3", "B": "llm_scene_v4"}
+    )
+    assert identity.A == "llm_scene_v3"
+    assert identity.B == "llm_scene_v4"
+
+    for payload in (
+        {"A": "llm_scene_v4", "B": "llm_scene_v4"},
+        {"A": "llm_scene_v2", "B": "llm_scene_v4"},
+        {"A": "llm_scene_v3", "B": "llm_scene_v4", "C": "llm_scene_v2"},
+    ):
+        with pytest.raises(ValueError):
+            BlindVariantIdentityV4.create(payload)
+
+
+def test_blind_variant_identity_rejects_stale_hash_after_label_flip():
+    """Catches private A/B identity tampering that retains its old canonical hash."""
+
+    identity = BlindVariantIdentityV4.create(
+        {"A": "llm_scene_v3", "B": "llm_scene_v4"}
+    )
+    changed = identity.model_copy(
+        update={"A": "llm_scene_v4", "B": "llm_scene_v3"}
+    )
+
+    with pytest.raises(ValueError, match="canonical_sha256"):
+        changed.validate_integrity()
+
+
+def test_case_evidence_parent_hash_binds_private_variant_identity():
+    """Catches replacement of a valid private mapping under a stale case hash."""
+
+    page = BaselinePageV4.create(
+        {"page_id": "page-1", "path": "page-1.png", "sha256": "a" * 64}
+    )
+    attempt = AttemptEvidenceV4.create(
+        {
+            "attempt_id": "attempt-1",
+            "run_id": "run-1",
+            "candidate_id": "candidate-1",
+            "status": "SUCCESS",
+            "latency_ms": 1,
+        }
+    )
+    decision = BlindDecisionV4.create(
+        {
+            "case_id": "case-01",
+            "decision": "A_BETTER",
+            "blind_payload_sha256": "b" * 64,
+        }
+    )
+    identity = BlindVariantIdentityV4.create(
+        {"A": "llm_scene_v4", "B": "llm_scene_v3"}
+    )
+    case = CampaignCaseEvidenceV4.create(
+        {
+            "case_id": "case-01",
+            "topic_fingerprint": "c" * 64,
+            "run_id": "run-1",
+            "candidate_id": "candidate-1",
+            "v4_pages": [page.model_dump(mode="json")],
+            "attempts": [attempt.model_dump(mode="json")],
+            "aesthetic_revision_count": 0,
+            "decision": decision.model_dump(mode="json"),
+            "blind_variant_identity": identity.model_dump(mode="json"),
+        }
+    )
+    swapped = BlindVariantIdentityV4.create(
+        {"A": "llm_scene_v3", "B": "llm_scene_v4"}
+    )
+    changed = case.model_copy(update={"blind_variant_identity": swapped})
+
+    with pytest.raises(ValueError, match="canonical_sha256"):
+        changed.validate_integrity()
+
+
+def test_post_review_case_evidence_requires_private_identity_with_decision():
+    """Prevents a completed blind decision from being stored without its A/B key."""
+
+    page = BaselinePageV4.create(
+        {"page_id": "page-1", "path": "page-1.png", "sha256": "a" * 64}
+    )
+    attempt = AttemptEvidenceV4.create(
+        {
+            "attempt_id": "attempt-1",
+            "run_id": "run-1",
+            "candidate_id": "candidate-1",
+            "status": "SUCCESS",
+            "latency_ms": 1,
+        }
+    )
+    decision = BlindDecisionV4.create(
+        {
+            "case_id": "case-01",
+            "decision": "A_BETTER",
+            "blind_payload_sha256": "b" * 64,
+        }
+    )
+
+    with pytest.raises(ValueError, match="private A/B identity"):
+        CampaignCaseEvidenceV4.create(
+            {
+                "case_id": "case-01",
+                "topic_fingerprint": "c" * 64,
+                "run_id": "run-1",
+                "candidate_id": "candidate-1",
+                "v4_pages": [page.model_dump(mode="json")],
+                "attempts": [attempt.model_dump(mode="json")],
+                "aesthetic_revision_count": 0,
+                "decision": decision.model_dump(mode="json"),
+            }
+        )
 
 
 def test_load_campaign_manifest_rechecks_each_frozen_source_and_baseline_page_byte(tmp_path):
@@ -361,6 +479,9 @@ def test_campaign_evidence_rechecks_nested_decision_hashes_after_model_copy(tmp_
                 "blind_payload_sha256": "a" * 64,
             }
         )
+        identity = BlindVariantIdentityV4.create(
+            {"A": "llm_scene_v3", "B": "llm_scene_v4"}
+        )
         attempt = AttemptEvidenceV4.create(
             {
                 "attempt_id": f"attempt-{case.case_id}",
@@ -381,6 +502,7 @@ def test_campaign_evidence_rechecks_nested_decision_hashes_after_model_copy(tmp_
                     "attempts": [attempt.model_dump(mode="json")],
                     "aesthetic_revision_count": 0,
                     "decision": decision.model_dump(mode="json"),
+                    "blind_variant_identity": identity.model_dump(mode="json"),
                 }
             )
         )

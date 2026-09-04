@@ -249,6 +249,33 @@ class BlindDecisionV4(_FrozenCampaignModel):
         return cls.model_validate(value)
 
 
+class BlindVariantIdentityV4(_FrozenCampaignModel):
+    """Private, hash-bound mapping from blind labels to workflow versions."""
+
+    A: Literal["llm_scene_v3", "llm_scene_v4"]
+    B: Literal["llm_scene_v3", "llm_scene_v4"]
+    canonical_sha256: StrictStr
+
+    @field_validator("canonical_sha256")
+    @classmethod
+    def validate_hash_shape(cls, value: str) -> str:
+        return _validate_sha256(value, "canonical_sha256")
+
+    @model_validator(mode="after")
+    def validate_identity(self) -> "BlindVariantIdentityV4":
+        if self.A == self.B:
+            raise ValueError("blind variants must map to distinct v3 and v4 workflows")
+        if self.canonical_sha256 != campaign_sha256(self, exclude={"canonical_sha256"}):
+            raise ValueError("blind variant identity canonical_sha256 mismatch")
+        return self
+
+    @classmethod
+    def create(cls, payload: Mapping[str, Any]) -> "BlindVariantIdentityV4":
+        value = _created_payload(payload)
+        value["canonical_sha256"] = campaign_sha256(value)
+        return cls.model_validate(value)
+
+
 class AttemptEvidenceV4(_FrozenCampaignModel):
     """One append-only projected v4 request attempt used by the release gate."""
 
@@ -288,6 +315,7 @@ class CampaignCaseEvidenceV4(_FrozenCampaignModel):
     attempts: tuple[AttemptEvidenceV4, ...]
     aesthetic_revision_count: StrictInt = Field(ge=0)
     decision: BlindDecisionV4 | None = None
+    blind_variant_identity: BlindVariantIdentityV4 | None = None
     critical_regression_page_keys: tuple[StrictStr, ...] = ()
     canonical_sha256: StrictStr
 
@@ -316,6 +344,10 @@ class CampaignCaseEvidenceV4(_FrozenCampaignModel):
             raise ValueError("campaign evidence attempt_id values must be unique per case")
         if self.decision is not None and self.decision.case_id != self.case_id:
             raise ValueError("blind decision case_id must match campaign evidence case_id")
+        if self.decision is not None and self.blind_variant_identity is None:
+            raise ValueError(
+                "post-review campaign evidence requires private A/B identity with its blind decision"
+            )
         known_page_keys = {
             campaign_page_key(self.case_id, page.page_id) for page in self.v4_pages
         }
@@ -335,11 +367,14 @@ class CampaignCaseEvidenceV4(_FrozenCampaignModel):
             attempt.validate_integrity()
         if self.decision is not None:
             self.decision.validate_integrity()
+        if self.blind_variant_identity is not None:
+            self.blind_variant_identity.validate_integrity()
 
     @classmethod
     def create(cls, payload: Mapping[str, Any]) -> "CampaignCaseEvidenceV4":
         value = _created_payload(payload)
         value.setdefault("decision", None)
+        value.setdefault("blind_variant_identity", None)
         value.setdefault("critical_regression_page_keys", ())
         value["v4_pages"] = tuple(
             BaselinePageV4.create(page).model_dump(mode="json")
@@ -351,6 +386,10 @@ class CampaignCaseEvidenceV4(_FrozenCampaignModel):
         )
         if value.get("decision") is not None:
             value["decision"] = BlindDecisionV4.create(value["decision"]).model_dump(mode="json")
+        if value.get("blind_variant_identity") is not None:
+            value["blind_variant_identity"] = BlindVariantIdentityV4.create(
+                value["blind_variant_identity"]
+            ).model_dump(mode="json")
         value["canonical_sha256"] = campaign_sha256(value)
         return cls.model_validate(value)
 
@@ -549,6 +588,7 @@ __all__ = [
     "AttemptEvidenceV4",
     "BaselinePageV4",
     "BlindDecisionV4",
+    "BlindVariantIdentityV4",
     "CampaignCaseEvidenceV4",
     "CampaignCaseV4",
     "CampaignEvidenceV4",
