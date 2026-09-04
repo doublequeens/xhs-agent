@@ -31,7 +31,46 @@ from src.evaluation.v4_comparison import (  # noqa: E402
 MANIFEST_PATH = ROOT / "tests" / "fixtures" / "llm_scene_v4" / "quality_manifest.json"
 
 
-def build_case_bundles(manifest: dict, case: dict) -> tuple[VariantBundle, VariantBundle]:
+def _write_complete_contact_sheet(pages: tuple[VariantPage, ...], destination: Path) -> Path:
+    """Render every source page into one private staging contact sheet."""
+
+    from PIL import Image
+
+    if not pages:
+        raise ValueError("offline review contact sheet requires at least one page")
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"offline review contact sheet already exists: {destination}")
+
+    images = []
+    for page in pages:
+        with Image.open(page.image_path) as source:
+            if source.format != "PNG":
+                raise ValueError(f"offline review source page must be a PNG: {page.image_path}")
+            images.append(source.convert("RGB"))
+
+    columns = min(3, len(images))
+    rows = (len(images) + columns - 1) // columns
+    cell_width = max(image.width for image in images)
+    cell_height = max(image.height for image in images)
+    contact_sheet = Image.new("RGB", (columns * cell_width, rows * cell_height), "#FFFFFF")
+    for ordinal, image in enumerate(images):
+        contact_sheet.paste(image, ((ordinal % columns) * cell_width, (ordinal // columns) * cell_height))
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    contact_sheet.save(destination, format="PNG")
+    with Image.open(destination) as saved_sheet:
+        if saved_sheet.format != "PNG":
+            raise ValueError(f"offline review contact sheet is not a PNG: {destination}")
+        saved_sheet.verify()
+    return destination
+
+
+def build_case_bundles(
+    manifest: dict,
+    case: dict,
+    *,
+    staging_dir: Path,
+) -> tuple[VariantBundle, VariantBundle]:
     corpus_root = MANIFEST_PATH.parent
     v3_pages = []
     v4_pages = []
@@ -58,11 +97,17 @@ def build_case_bundles(manifest: dict, case: dict) -> tuple[VariantBundle, Varia
             )
         )
     critic = case["critic"]
+    v3_page_tuple = tuple(v3_pages)
+    v4_page_tuple = tuple(v4_pages)
     return (
         VariantBundle(
             workflow_version="llm_scene_v3",
             topic=case["case_id"],
-            pages=tuple(v3_pages),
+            pages=v3_page_tuple,
+            contact_sheet_path=_write_complete_contact_sheet(
+                v3_page_tuple,
+                staging_dir / "baseline-contact-sheet.png",
+            ),
             attempts=int(critic.get("revision_round", 0)) + 1,
             latency_ms=0,
             revision_rounds=int(critic.get("revision_round", 0)),
@@ -70,7 +115,11 @@ def build_case_bundles(manifest: dict, case: dict) -> tuple[VariantBundle, Varia
         VariantBundle(
             workflow_version="llm_scene_v4",
             topic=case["case_id"],
-            pages=tuple(v4_pages),
+            pages=v4_page_tuple,
+            contact_sheet_path=_write_complete_contact_sheet(
+                v4_page_tuple,
+                staging_dir / "candidate-contact-sheet.png",
+            ),
             attempts=int(critic.get("revision_round", 0)) + 1,
             latency_ms=0,
             revision_rounds=int(critic.get("revision_round", 0)),
@@ -98,7 +147,11 @@ def main(argv: list[str] | None = None) -> int:
 
     index = []
     for case in manifest["cases"]:
-        v3, v4 = build_case_bundles(manifest, case)
+        v3, v4 = build_case_bundles(
+            manifest,
+            case,
+            staging_dir=output / case["case_id"] / "staging",
+        )
         report = build_blind_report(v3, v4, seed=case["case_id"])
         sheets = compose_contact_sheets(report, output / case["case_id"] / "sheets")
         (output / case["case_id"] / "blind-payload.json").write_text(
