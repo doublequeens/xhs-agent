@@ -10,12 +10,18 @@ import pytest
 
 from src.evaluation.v4_campaign import (
     AttemptEvidenceV4,
+    BaselinePageV4,
     BlindDecisionV4,
     CampaignCaseEvidenceV4,
     CampaignEvidenceV4,
     CampaignManifestV4,
     campaign_page_key,
     load_campaign_manifest,
+)
+
+
+QUALITY_MANIFEST = (
+    Path(__file__).resolve().parents[1] / "fixtures" / "llm_scene_v4" / "quality_manifest.json"
 )
 
 
@@ -44,23 +50,8 @@ def _with_hash(payload: dict) -> dict:
 
 def campaign_payload(tmp_path: Path, *, case_count: int) -> tuple[dict, Path]:
     tmp_path.mkdir(parents=True, exist_ok=True)
-    quality_path = tmp_path / "quality-manifest.json"
-    quality_bytes = json.dumps(
-        {
-            "campaign": {
-                "min_topics": 10,
-                "min_pages": 75,
-                "min_better_or_equal_ratio": 0.8,
-                "max_attempts_per_candidate": 14,
-                "max_aesthetic_revisions": 2,
-                "max_request_ms": 60000,
-            },
-            "cases": [{"case_id": "quality-case", "pages": []}],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    quality_path.write_bytes(quality_bytes)
+    quality_path = QUALITY_MANIFEST
+    quality_bytes = quality_path.read_bytes()
 
     cases: list[dict] = []
     for number in range(case_count):
@@ -69,7 +60,26 @@ def campaign_payload(tmp_path: Path, *, case_count: int) -> tuple[dict, Path]:
         pages_root = root / "pages"
         pages_root.mkdir(parents=True)
         source_path = root / "source-contract.json"
-        source_bytes = json.dumps({"title": f"topic-{number + 1}"}, sort_keys=True).encode("utf-8")
+        source_bytes = json.dumps(
+            {
+                "domain": "beauty",
+                "profile_version": "beauty-v1",
+                "focus_keyword": f"keyword-{number + 1}",
+                "topic": f"topic-{number + 1}",
+                "topic_id": f"topic-{number + 1}",
+                "angle": "angle",
+                "angle_id": "angle-1",
+                "target_group": "target group",
+                "core_pain": "core pain",
+                "title": "Frozen title",
+                "cover_copy": "Frozen cover",
+                "first_screen_promise": "Frozen promise",
+                "content": "Frozen content",
+                "hashtags": ["#frozen"],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
         source_path.write_bytes(source_bytes)
         page_path = pages_root / "page-1.png"
         page_bytes = f"png-{number + 1}".encode("ascii")
@@ -131,6 +141,14 @@ def write_valid_campaign(tmp_path: Path, *, case_count: int) -> tuple[Path, Path
     return manifest_path, quality_path
 
 
+def _write_rehashed_manifest(path: Path, payload: dict) -> None:
+    path.write_text(json.dumps(_rehash_manifest(payload)), encoding="utf-8")
+
+
+def _rehash_case(case: dict) -> dict:
+    return _with_hash({key: value for key, value in case.items() if key != "canonical_sha256"})
+
+
 def test_campaign_manifest_rejects_duplicate_cases_and_unqualified_pages(tmp_path):
     """Rejects identity collisions that would collapse distinct campaign evidence."""
 
@@ -154,10 +172,17 @@ def test_campaign_page_key_is_case_qualified():
         campaign_page_key("case-01", "case-01:page-1")
 
 
-def test_load_campaign_manifest_rechecks_every_source_and_baseline_byte(tmp_path):
-    """Catches byte mutation after a campaign manifest was frozen."""
+def test_load_campaign_manifest_rechecks_each_frozen_source_and_baseline_page_byte(tmp_path):
+    """Catches source and baseline page byte mutation after a manifest was frozen."""
 
     manifest_path, quality_path = write_valid_campaign(tmp_path, case_count=10)
+    loaded = load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
+    source = Path(loaded.cases[0].source_contract_path)
+    source.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="sha256"):
+        load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
+
+    manifest_path, quality_path = write_valid_campaign(tmp_path / "page", case_count=10)
     loaded = load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
     baseline = Path(loaded.cases[0].baseline_pages[0].path)
     baseline.write_bytes(b"changed")
@@ -198,6 +223,116 @@ def test_loader_rejects_duplicate_topic_fingerprints_even_with_unique_case_ids(t
 
     with pytest.raises(ValueError, match="topic_fingerprint"):
         load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
+
+
+def test_campaign_manifest_requires_ten_beauty_skincare_cases(tmp_path):
+    """Prevents under-sized or non-skincare corpora from satisfying the G4 scope."""
+
+    payload, _ = campaign_payload(tmp_path, case_count=9)
+    with pytest.raises(ValueError, match="at least 10"):
+        CampaignManifestV4.create(payload)
+
+    payload, _ = campaign_payload(tmp_path / "domain", case_count=10)
+    payload["cases"][0]["domain"] = "wellness"
+    with pytest.raises(ValueError, match="beauty"):
+        CampaignManifestV4.create(payload)
+
+
+def test_loader_rejects_substituted_threshold_file_even_when_manifest_rehashes_to_it(tmp_path):
+    """Prevents a caller from weakening the trusted G4 thresholds by replacement."""
+
+    payload, _ = campaign_payload(tmp_path, case_count=10)
+    weakened = tmp_path / "weakened-quality-manifest.json"
+    weakened_bytes = json.dumps(
+        {"campaign": {"min_topics": 1, "min_pages": 1}},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    weakened.write_bytes(weakened_bytes)
+    payload["thresholds_sha256"] = _sha256(weakened_bytes)
+    manifest_path = tmp_path / "campaign-manifest.json"
+    _write_rehashed_manifest(manifest_path, payload)
+
+    with pytest.raises(ValueError, match="trusted"):
+        load_campaign_manifest(manifest_path, quality_manifest_path=weakened)
+
+
+def test_loader_rejects_correctly_hashed_malformed_source_contract(tmp_path):
+    """Prevents a byte-hashed non-publish-package source from seeding a v4 run."""
+
+    payload, quality_path = campaign_payload(tmp_path, case_count=10)
+    case = dict(payload["cases"][0])
+    malformed = b'{"title":"not a complete publish package"}'
+    Path(case["source_contract_path"]).write_bytes(malformed)
+    case["source_contract_sha256"] = _sha256(malformed)
+    baseline_manifest_path = Path(case["baseline_bundle_path"]) / "baseline-manifest.json"
+    baseline_manifest = json.loads(baseline_manifest_path.read_text(encoding="utf-8"))
+    baseline_manifest["source_contract_sha256"] = case["source_contract_sha256"]
+    baseline_manifest_bytes = json.dumps(
+        baseline_manifest, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    baseline_manifest_path.write_bytes(baseline_manifest_bytes)
+    case["baseline_manifest_sha256"] = _sha256(baseline_manifest_bytes)
+    payload["cases"][0] = _rehash_case(case)
+    manifest_path = tmp_path / "campaign-manifest.json"
+    _write_rehashed_manifest(manifest_path, payload)
+
+    with pytest.raises(ValueError, match="source contract"):
+        load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
+
+
+def test_loader_rejects_baseline_manifest_path_that_differs_from_case_page_binding(tmp_path):
+    """Prevents a baseline manifest from naming a different in-root PNG with the same hash."""
+
+    payload, quality_path = campaign_payload(tmp_path, case_count=10)
+    case = dict(payload["cases"][0])
+    root = Path(case["baseline_bundle_path"])
+    original = root / "pages" / "page-1.png"
+    alternate = root / "pages" / "alternate.png"
+    alternate.write_bytes(original.read_bytes())
+    baseline_manifest_path = root / "baseline-manifest.json"
+    baseline_manifest = json.loads(baseline_manifest_path.read_text(encoding="utf-8"))
+    baseline_manifest["pages"][0]["path"] = "pages/alternate.png"
+    baseline_manifest_bytes = json.dumps(
+        baseline_manifest, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    baseline_manifest_path.write_bytes(baseline_manifest_bytes)
+    case["baseline_manifest_sha256"] = _sha256(baseline_manifest_bytes)
+    payload["cases"][0] = _rehash_case(case)
+    manifest_path = tmp_path / "campaign-manifest.json"
+    _write_rehashed_manifest(manifest_path, payload)
+
+    with pytest.raises(ValueError, match="path"):
+        load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
+
+
+def test_case_evidence_rejects_unknown_or_malformed_critical_page_keys():
+    """Prevents regression evidence from smuggling empty or non-existent page identities."""
+
+    page = BaselinePageV4.create(
+        {"page_id": "page-1", "path": "page-1.png", "sha256": "a" * 64}
+    )
+    attempt = AttemptEvidenceV4.create(
+        {
+            "attempt_id": "attempt-1",
+            "run_id": "run-1",
+            "candidate_id": "candidate-1",
+            "status": "SUCCESS",
+            "latency_ms": 1,
+        }
+    )
+    payload = {
+        "case_id": "case-01",
+        "topic_fingerprint": "b" * 64,
+        "run_id": "run-1",
+        "candidate_id": "candidate-1",
+        "v4_pages": [page.model_dump(mode="json")],
+        "attempts": [attempt.model_dump(mode="json")],
+        "aesthetic_revision_count": 0,
+    }
+    for key in ("case-01:", "case-01:page-1:extra", "case-01:unknown"):
+        with pytest.raises(ValueError, match="case-qualified"):
+            CampaignCaseEvidenceV4.create({**payload, "critical_regression_page_keys": [key]})
 
 
 def test_campaign_evidence_rechecks_nested_decision_hashes_after_model_copy(tmp_path):

@@ -18,10 +18,16 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, field_validator, model_validator
 
+from src.editorial_carousel.publish_profile import resolve_publish_package_profile
+from src.nodes.v4.content import content_atomizer_node, content_lock_builder_node
 from src.schemas.v4.runtime import canonical_json
 
 
 _SHA256_CHARS = frozenset("0123456789abcdef")
+_TRUSTED_QUALITY_MANIFEST_PATH = (
+    Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "llm_scene_v4" / "quality_manifest.json"
+).resolve()
+_TRUSTED_QUALITY_MANIFEST_SHA256 = "1671e27d1011b67001fa08e670a320f012c70d6a51f46d61d2b929cb8feabf12"
 
 
 def _validate_sha256(value: str, field_name: str) -> str:
@@ -310,8 +316,13 @@ class CampaignCaseEvidenceV4(_FrozenCampaignModel):
             raise ValueError("campaign evidence attempt_id values must be unique per case")
         if self.decision is not None and self.decision.case_id != self.case_id:
             raise ValueError("blind decision case_id must match campaign evidence case_id")
-        if any(not key.startswith(f"{self.case_id}:") for key in self.critical_regression_page_keys):
-            raise ValueError("critical regression page keys must be case-qualified")
+        known_page_keys = {
+            campaign_page_key(self.case_id, page.page_id) for page in self.v4_pages
+        }
+        if any(key not in known_page_keys for key in self.critical_regression_page_keys):
+            raise ValueError(
+                "critical regression page keys must be exact case-qualified v4 page IDs"
+            )
         if self.canonical_sha256 != campaign_sha256(self, exclude={"canonical_sha256"}):
             raise ValueError("campaign case evidence canonical_sha256 mismatch")
         return self
@@ -433,7 +444,7 @@ def _regular_file_below(path: str, *, root: Path, label: str) -> tuple[Path, byt
     return resolved, resolved.read_bytes()
 
 
-def _validate_baseline_manifest(case: CampaignCaseV4, raw: bytes) -> None:
+def _validate_baseline_manifest(case: CampaignCaseV4, raw: bytes) -> tuple[Mapping[str, Any], ...]:
     """Ensure the hash-bound manifest describes exactly the pages this case names."""
 
     try:
@@ -448,13 +459,37 @@ def _validate_baseline_manifest(case: CampaignCaseV4, raw: bytes) -> None:
     if not isinstance(pages, list):
         raise ValueError("baseline manifest must contain pages")
     expected = [(page.page_id, page.sha256) for page in case.baseline_pages]
-    observed = []
+    observed: list[tuple[Any, Any]] = []
+    declared_pages: list[Mapping[str, Any]] = []
     for page in pages:
         if not isinstance(page, dict):
             raise ValueError("baseline manifest pages must be objects")
+        if not isinstance(page.get("path"), str) or not page["path"]:
+            raise ValueError("baseline manifest pages must declare a path")
         observed.append((page.get("page_id"), page.get("sha256")))
+        declared_pages.append(page)
     if observed != expected:
         raise ValueError("baseline manifest pages do not match campaign case")
+    return tuple(declared_pages)
+
+
+def _validate_source_contract(case: CampaignCaseV4, raw: bytes) -> None:
+    """Re-open a frozen source through the profile and v4 ContentLock boundary."""
+
+    try:
+        source = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("source contract must be valid UTF-8 JSON") from error
+    if not isinstance(source, dict):
+        raise ValueError("source contract must be a publish-package object")
+    if source.get("domain") != case.domain:
+        raise ValueError("source contract domain does not match campaign case")
+    try:
+        resolve_publish_package_profile(source)
+        atomized = content_atomizer_node({"publish_package": source})
+        content_lock_builder_node({**atomized, "publish_package": source})
+    except (TypeError, ValueError) as error:
+        raise ValueError("source contract failed publish-package/profile/content-lock validation") from error
 
 
 def load_campaign_manifest(path: Path, *, quality_manifest_path: Path) -> CampaignManifestV4:
@@ -468,14 +503,19 @@ def load_campaign_manifest(path: Path, *, quality_manifest_path: Path) -> Campai
     manifest.validate_integrity()
 
     try:
-        quality_bytes = Path(quality_manifest_path).read_bytes()
+        provided_quality_path = Path(quality_manifest_path).resolve(strict=True)
+        quality_bytes = _TRUSTED_QUALITY_MANIFEST_PATH.read_bytes()
         quality_payload = json.loads(quality_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError("quality manifest must be readable UTF-8 JSON") from error
+        raise ValueError("trusted quality manifest must be readable UTF-8 JSON") from error
+    if provided_quality_path != _TRUSTED_QUALITY_MANIFEST_PATH:
+        raise ValueError("quality manifest must be the trusted G4 quality fixture")
+    if _sha256_bytes(quality_bytes) != _TRUSTED_QUALITY_MANIFEST_SHA256:
+        raise ValueError("trusted quality manifest sha256 drifted from the approved G4 fixture")
     if not isinstance(quality_payload, dict) or not isinstance(quality_payload.get("campaign"), dict):
-        raise ValueError("quality manifest must declare campaign thresholds")
-    if _sha256_bytes(quality_bytes) != manifest.thresholds_sha256:
-        raise ValueError("quality manifest sha256 does not match campaign thresholds_sha256")
+        raise ValueError("trusted quality manifest must declare campaign thresholds")
+    if manifest.thresholds_sha256 != _TRUSTED_QUALITY_MANIFEST_SHA256:
+        raise ValueError("campaign thresholds_sha256 does not match the trusted G4 fixture")
 
     for case in manifest.cases:
         bundle_root = Path(case.baseline_bundle_path)
@@ -484,14 +524,22 @@ def load_campaign_manifest(path: Path, *, quality_manifest_path: Path) -> Campai
         )
         if _sha256_bytes(source_bytes) != case.source_contract_sha256:
             raise ValueError("source contract sha256 does not match campaign case")
+        _validate_source_contract(case, source_bytes)
         _, baseline_manifest_bytes = _regular_file_below(
             "baseline-manifest.json", root=bundle_root, label="baseline manifest"
         )
         if _sha256_bytes(baseline_manifest_bytes) != case.baseline_manifest_sha256:
             raise ValueError("baseline manifest sha256 does not match campaign case")
-        _validate_baseline_manifest(case, baseline_manifest_bytes)
-        for page in case.baseline_pages:
-            _, page_bytes = _regular_file_below(page.path, root=bundle_root, label="baseline page")
+        manifest_pages = _validate_baseline_manifest(case, baseline_manifest_bytes)
+        for page, manifest_page in zip(case.baseline_pages, manifest_pages, strict=True):
+            manifest_page_path, _ = _regular_file_below(
+                manifest_page["path"], root=bundle_root, label="baseline manifest page"
+            )
+            page_path, page_bytes = _regular_file_below(
+                page.path, root=bundle_root, label="baseline page"
+            )
+            if manifest_page_path != page_path:
+                raise ValueError("baseline manifest page path does not match campaign case page binding")
             if _sha256_bytes(page_bytes) != page.sha256:
                 raise ValueError("baseline page sha256 does not match campaign case")
     return manifest
