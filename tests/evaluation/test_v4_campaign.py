@@ -190,6 +190,18 @@ def test_load_campaign_manifest_rechecks_each_frozen_source_and_baseline_page_by
         load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
 
 
+def test_loader_rejects_baseline_manifest_byte_drift_without_a_rehashed_case_reference(tmp_path):
+    """Catches a changed baseline manifest before trusting its page declarations."""
+
+    manifest_path, quality_path = write_valid_campaign(tmp_path, case_count=10)
+    loaded = load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
+    baseline_manifest_path = Path(loaded.cases[0].baseline_bundle_path) / "baseline-manifest.json"
+    baseline_manifest_path.write_bytes(baseline_manifest_path.read_bytes() + b"\n")
+
+    with pytest.raises(ValueError, match="baseline manifest sha256"):
+        load_campaign_manifest(manifest_path, quality_manifest_path=quality_path)
+
+
 def test_loader_rejects_source_outside_its_declared_frozen_bundle(tmp_path):
     """Prevents a valid hash from authorizing a source contract outside the case root."""
 
