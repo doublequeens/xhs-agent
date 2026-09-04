@@ -48,4 +48,3 @@ def test_offline_shadow_review_builds_complete_contact_sheets_in_output_tree(tmp
                         y = (ordinal // 3) * 1440
                         tile = contact_sheet.crop((x, y, x + 1080, y + 1440)).convert("RGB")
                         assert ImageChops.difference(tile, source.convert("RGB")).getbbox() is None
-
