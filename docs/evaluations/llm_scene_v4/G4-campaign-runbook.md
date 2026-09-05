@@ -48,11 +48,15 @@ python main.py --shadow-v4-from <v3_run_id>
 该命令创建链接的 v4 shadow run 并进入 v4 链。到达 Human Review 中断（`WAITING_HUMAN`）后：
 
 ```bash
+python main.py --review-materialize <new_thread_id>   # 验证并打印本地 review/index.html 的 file:// URI
 python main.py --review-show <new_thread_id>          # 打开 file:// review/index.html 人工查看
 python main.py --review-submit <new_thread_id> --review-intent intent.json   # 提交决定
+python main.py --review-verify <new_thread_id> --review-reference reference.json  # 重开决定与全部绑定字节
 python main.py --resume <new_thread_id>
 ```
 
+- 本地 review CLI 对处于精确 `WAITING_HUMAN/awaiting_review` 的 v4 `production` 和 `shadow` run
+  都可用；它仍只接受 checkpoint 中的外部 workspace 引用，且所有决定保持 append-only 并在恢复前重验。
 - intent.json 由战役协议规定统一动作：**APPROVE**（Q4 通过时）或 **AESTHETIC_OVERRIDE**（仅当审核者
   接受该页审美缺陷且给出 ≥8 字实质理由）。**禁止**在本战役中使用 REQUEST_REVISION /
   REJECT_OR_REPLACE_ASSET / VISIBLE_COPY_EDIT——它们会改变可比性；若发生，该主题作废重跑。

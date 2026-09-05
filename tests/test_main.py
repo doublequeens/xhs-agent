@@ -1797,7 +1797,7 @@ def test_v4_review_cli_requires_v4_run_and_only_shows_local_workspace(tmp_path, 
     registry.close()
 
 
-def test_v4_review_cli_requires_production_waiting_human_run(tmp_path, monkeypatch):
+def test_v4_review_cli_accepts_waiting_shadow_run(tmp_path, monkeypatch):
     main = _load_main(monkeypatch)
     workspace_root = tmp_path / "review"
     workspace_root.mkdir()
@@ -1808,14 +1808,17 @@ def test_v4_review_cli_requires_production_waiting_human_run(tmp_path, monkeypat
         "shadow-thread",
         workflow_version="llm_scene_v4",
         run_mode="shadow",
+        status="awaiting_review",
         execution_state="WAITING_HUMAN",
     )
-    with pytest.raises(main.RunRegistryError, match="shadow"):
-        main.run_v4_review_cli(
-            main.parse_cli_args(["--review-show", "shadow-thread"]),
-            registry,
-            workspace_loader=lambda _run: workspace,
-        )
+    loaded = []
+    result = main.run_v4_review_cli(
+        main.parse_cli_args(["--review-show", "shadow-thread"]),
+        registry,
+        workspace_loader=lambda run: loaded.append(run.run_mode) or workspace,
+    )
+    assert result is workspace
+    assert loaded == ["shadow"]
     registry.create_run(
         "running-thread",
         workflow_version="llm_scene_v4",

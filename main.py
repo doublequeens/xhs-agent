@@ -642,8 +642,6 @@ def run_v4_review_cli(
         raise RunRegistryError(f"找不到 v4 review 任务：{run_ref}")
     if run.workflow_version != "llm_scene_v4":
         raise RunRegistryError("local review operations require workflow_version=llm_scene_v4")
-    if run.run_mode != "production":
-        raise RunRegistryError("local review operations do not accept shadow runs")
     if run.execution_state != "WAITING_HUMAN" or run.status != "awaiting_review":
         raise RunRegistryError(
             "local v4 review operations require an exact WAITING_HUMAN/awaiting_review run"
