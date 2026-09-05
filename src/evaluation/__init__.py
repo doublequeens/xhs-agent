@@ -32,6 +32,7 @@ from .v4_comparison import (
     compose_contact_sheets,
 )
 from .v4_campaign_runner import CampaignProgressV4, CampaignRunner, LangGraphCampaignDriver
+from .v4_baseline import freeze_baseline_case, write_campaign_manifest
 
 __all__ = [
     "AttemptEvidenceV4",
@@ -57,7 +58,9 @@ __all__ = [
     "derive_campaign_metrics",
     "evaluate_calibration",
     "evaluate_release_gate",
+    "freeze_baseline_case",
     "load_quality_manifest",
     "load_campaign_manifest",
     "LangGraphCampaignDriver",
+    "write_campaign_manifest",
 ]
