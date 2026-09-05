@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -21,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from src.evaluation.v4_calibration import load_quality_manifest  # noqa: E402
+from src.evaluation.v4_campaign import load_campaign_manifest  # noqa: E402
+from src.evaluation.v4_campaign_runner import CampaignRunner  # noqa: E402
 from src.evaluation.v4_comparison import (  # noqa: E402
     VariantBundle,
     VariantPage,
@@ -129,21 +132,44 @@ def build_case_bundles(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render blind v4 shadow review evidence")
-    parser.add_argument("--cases", type=int, default=10, help="number of campaign cases (manual mode)")
+    parser.add_argument("--cases", type=int, default=None, help="number of campaign cases (offline mode only)")
     parser.add_argument("--output", type=Path, default=Path("outputs/review/llm_scene_v4"))
     parser.add_argument("--campaign", action="store_true", help="run the credential-backed G4 campaign (manual)")
+    parser.add_argument("--manifest", type=Path, help="frozen G4 campaign manifest (required with --campaign)")
+    parser.add_argument("--resume-case", help="resume exactly one campaign case at Human Review")
+    parser.add_argument("--intent", type=Path, help="bounded Human Review intent JSON for --resume-case")
     args = parser.parse_args(argv)
+
+    if args.campaign:
+        if args.manifest is None:
+            parser.error("--campaign requires --manifest")
+        if args.cases is not None:
+            parser.error("--cases is not valid with --campaign; manifest membership is authoritative")
+        if (args.resume_case is None) != (args.intent is None):
+            parser.error("--resume-case and --intent must be supplied together")
+        if not os.environ.get("GEMINI_API_KEY"):
+            parser.error("--campaign requires GEMINI_API_KEY before creating campaign state")
+        campaign = load_campaign_manifest(args.manifest, quality_manifest_path=MANIFEST_PATH)
+        runner = CampaignRunner.production(campaign, output_root=args.output)
+        if args.resume_case is None:
+            progress = runner.start_pending_cases()
+        else:
+            try:
+                intent = json.loads(args.intent.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                parser.error(f"--intent must be readable JSON: {error}")
+            if not isinstance(intent, dict):
+                parser.error("--intent must contain one JSON object")
+            progress = runner.resume_case(args.resume_case, intent)
+        print(progress.to_json())
+        return 0 if progress.failed == 0 else 1
+
+    if args.resume_case is not None or args.intent is not None:
+        parser.error("--resume-case/--intent require --campaign")
 
     manifest = load_quality_manifest(MANIFEST_PATH)
     output = args.output
     output.mkdir(parents=True, exist_ok=True)
-    if args.campaign:
-        print(
-            "G4 campaign mode requires explicit credentials and human approval; "
-            "run it manually with the documented provider flags.",
-            file=sys.stderr,
-        )
-        return 2
 
     index = []
     for case in manifest["cases"]:

@@ -31,6 +31,7 @@ from .v4_comparison import (
     build_blind_report,
     compose_contact_sheets,
 )
+from .v4_campaign_runner import CampaignProgressV4, CampaignRunner, LangGraphCampaignDriver
 
 __all__ = [
     "AttemptEvidenceV4",
@@ -44,6 +45,8 @@ __all__ = [
     "CampaignEvidenceV4",
     "CampaignMetricsV4",
     "CampaignManifestV4",
+    "CampaignProgressV4",
+    "CampaignRunner",
     "CampaignThresholdsV4",
     "ReleaseGateResult",
     "VariantBundle",
@@ -56,4 +59,5 @@ __all__ = [
     "evaluate_release_gate",
     "load_quality_manifest",
     "load_campaign_manifest",
+    "LangGraphCampaignDriver",
 ]

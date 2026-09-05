@@ -69,11 +69,11 @@ def _get_v4_gateway() -> Any:
     return _V4_GATEWAY
 
 
-def _gateway_node(node_fn):
-    """Bind a visual node to the lazy default v4 gateway factory."""
+def _gateway_node(node_fn, *, gateway: Any | None = None):
+    """Bind a visual node to one injected gateway or the lazy default factory."""
 
     def wrapped(state):
-        return node_fn(state, gateway=_get_v4_gateway())
+        return node_fn(state, gateway=_get_v4_gateway() if gateway is None else gateway)
 
     wrapped.__name__ = getattr(node_fn, "__name__", "v4_gateway_node")
     return wrapped
@@ -224,6 +224,8 @@ def create_graph_v4(
     checkpoint_path=DEFAULT_CHECKPOINT_PATH,
     *,
     entry_point: Literal["domain_router", "content_atomizer"] = "domain_router",
+    gateway: Any | None = None,
+    shadow_root=None,
 ):
     """Build the ``llm_scene_v4`` workflow with v4-only visual routing."""
 
@@ -238,11 +240,11 @@ def create_graph_v4(
     builder.add_node("content_lock_builder", v4content.content_lock_builder_node)
     builder.add_node(
         "semantic_modeling",
-        _gateway_node(v4semantic.semantic_modeling_node),
+        _gateway_node(v4semantic.semantic_modeling_node, gateway=gateway),
     )
     builder.add_node(
         "visual_authoring",
-        _gateway_node(v4authoring.visual_authoring_node),
+        _gateway_node(v4authoring.visual_authoring_node, gateway=gateway),
     )
     builder.add_node("asset_resolver", v4assets.asset_resolver_node)
     builder.add_node(
@@ -253,7 +255,7 @@ def create_graph_v4(
     builder.add_node("generic_scene_renderer", v4render.render_node)
     builder.add_node("render_qa", v4render.render_qa_node)
     builder.add_node(
-        "visual_critic", _gateway_node(v4critic.aesthetic_critic_node)
+        "visual_critic", _gateway_node(v4critic.aesthetic_critic_node, gateway=gateway)
     )
     builder.add_node("review_workspace_builder", _review_workspace_builder_node)
     builder.add_node("human_review", v4human_review.human_review_node)
@@ -262,7 +264,13 @@ def create_graph_v4(
     # Terminal writers: production reuses the v3 memory writer; shadow writes
     # an isolated evaluation bundle and never reaches content_writer.
     builder.add_node("content_writer", nodes.content_writer_node)
-    builder.add_node("shadow_artifact_writer", v4shadow_writer.shadow_writer_node)
+    if shadow_root is None:
+        builder.add_node("shadow_artifact_writer", v4shadow_writer.shadow_writer_node)
+    else:
+        def shadow_writer(state):
+            return v4shadow_writer.shadow_writer_node(state, shadow_root=shadow_root)
+
+        builder.add_node("shadow_artifact_writer", shadow_writer)
 
     if entry_point == "content_atomizer":
         builder.set_entry_point("content_atomizer")
