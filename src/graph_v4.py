@@ -209,6 +209,7 @@ def build_campaign_initial_state(
     package = _read_verified_source_contract(case)
     return {
         "run_id": thread_id,
+        "workflow_version": "llm_scene_v4",
         "run_mode": "shadow",
         "source_run_id": case.case_id,
         "candidate_id": "candidate-1",

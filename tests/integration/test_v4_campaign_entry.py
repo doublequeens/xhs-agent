@@ -130,6 +130,7 @@ def test_campaign_seed_uses_the_verified_source_contract_unchanged(campaign_case
     state = build_campaign_initial_state(campaign_case, thread_id="case-01-run")
     assert state == {
         "run_id": "case-01-run",
+        "workflow_version": "llm_scene_v4",
         "run_mode": "shadow",
         "source_run_id": "case-01",
         "candidate_id": "candidate-1",

@@ -30,10 +30,12 @@ from src.evaluation.v4_campaign import (
 from src.run_registry import AgentRun, RunRegistry
 from src.schemas.v4.publishing import ShadowManifestV4
 from src.schemas.v4.runtime import AttemptStarted, canonical_json
+from src.visual_ai.protocols import InvocationPolicy
 from src.visual_runtime.attempt_ledger import AttemptLedger
 
 
 _TERMINAL = frozenset({"COMPLETED", "FAILED_FATAL", "INTERRUPTED_EXHAUSTED"})
+_CAMPAIGN_REVIEW_ACTIONS = frozenset({"APPROVE", "AESTHETIC_OVERRIDE"})
 
 
 def _utc_now() -> str:
@@ -68,6 +70,29 @@ class _CampaignCaseStore:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self.path = self.root / "case-events.jsonl"
+        self.binding_path = self.root / "campaign-binding.json"
+
+    def bind(self, manifest: CampaignManifestV4) -> None:
+        """Bind this output root to one immutable campaign before any case use."""
+
+        binding = {
+            "campaign_id": manifest.campaign_id,
+            "campaign_manifest_sha256": manifest.canonical_sha256,
+        }
+        if self.binding_path.exists():
+            try:
+                existing = json.loads(self.binding_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise ValueError("campaign binding is unreadable") from error
+            if existing != binding:
+                raise ValueError("campaign binding differs from the requested manifest")
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            with self.binding_path.open("x", encoding="utf-8") as stream:
+                json.dump(binding, stream, ensure_ascii=False, sort_keys=True)
+        except FileExistsError:
+            self.bind(manifest)
 
     def latest(self) -> dict[str, _CaseRecord]:
         if not self.path.exists():
@@ -110,10 +135,27 @@ class LangGraphCampaignDriver:
         return {"status": "RUNNING", "values": values}
 
     def start(self, run: AgentRun, initial_state: Mapping[str, Any]) -> Mapping[str, Any]:
+        existing = self.graph.get_state(self._config(run))
+        if existing.values or existing.next:
+            raise ValueError("campaign checkpoint already exists for this thread")
         self.graph.invoke(dict(initial_state), self._config(run))
         return self._outcome(run)
 
-    def resume(self, run: AgentRun, intent: Mapping[str, Any]) -> Mapping[str, Any]:
+    def resume(
+        self, run: AgentRun, intent: Mapping[str, Any], *, candidate_id: str
+    ) -> Mapping[str, Any]:
+        if run.workflow_version != "llm_scene_v4" or run.run_mode != "shadow":
+            raise ValueError("campaign resume requires an exact v4 shadow registry run")
+        snapshot = self.graph.get_state(self._config(run))
+        values = dict(snapshot.values)
+        if (
+            tuple(snapshot.next) != ("human_review",)
+            or values.get("workflow_version") != "llm_scene_v4"
+            or values.get("run_id") != run.thread_id
+            or values.get("candidate_id") != candidate_id
+            or values.get("run_mode") != "shadow"
+        ):
+            raise ValueError("campaign resume checkpoint identity or waiting interrupt is invalid")
         self.graph.invoke(Command(resume={"intent": dict(intent)}), self._config(run))
         return self._outcome(run)
 
@@ -148,14 +190,18 @@ class CampaignRunner:
     ) -> "CampaignRunner":
         """Build the real v4-only runner after validating the required secret."""
 
+        manifest.validate_integrity()
+        root = cls._validated_output_root(output_root)
         if not os.environ.get("GEMINI_API_KEY"):
             raise ValueError("GEMINI_API_KEY is required before starting a G4 campaign")
         from src.graph_v4 import create_graph_v4
         from src.visual_ai.factory import get_v4_visual_llm_gateway
 
-        root = Path(output_root)
         ledger = AttemptLedger(registry_path, result_root=root / "attempt-results")
-        gateway = get_v4_visual_llm_gateway(ledger=ledger)
+        gateway = get_v4_visual_llm_gateway(
+            ledger=ledger,
+            default_policy=InvocationPolicy(deadline_seconds=60.0, max_attempts=3),
+        )
         graph = create_graph_v4(
             checkpoint_path=checkpoint_path,
             entry_point="content_atomizer",
@@ -169,6 +215,25 @@ class CampaignRunner:
             output_root=root,
             attempt_ledger=ledger,
         )
+
+    @staticmethod
+    def _validated_output_root(output_root: Path) -> Path:
+        try:
+            root = Path(output_root).resolve(strict=False)
+            repository_root = Path(__file__).resolve().parents[2]
+            forbidden_roots = tuple(
+                (repository_root / relative).resolve(strict=False)
+                for relative in (
+                    "outputs/publish",
+                    "data/chroma",
+                    "data/xhs_memory.db",
+                )
+            )
+        except (OSError, RuntimeError) as error:
+            raise ValueError("campaign output root is unresolvable") from error
+        if any(root == forbidden or root.is_relative_to(forbidden) for forbidden in forbidden_roots):
+            raise ValueError("campaign output root is a forbidden production store or descendant")
+        return root
 
     def thread_id(self, case: CampaignCaseV4) -> str:
         return f"g4-{self.manifest.campaign_id}-{case.case_id}"
@@ -198,6 +263,7 @@ class CampaignRunner:
 
     def start_pending_cases(self) -> CampaignProgressV4:
         self.manifest.validate_integrity()
+        self.case_store.bind(self.manifest)
         latest = self.case_store.latest()
         for case in self.manifest.cases:
             # A candidate identity is immutable campaign evidence.  A rerun must
@@ -219,6 +285,8 @@ class CampaignRunner:
             except BaseException as error:
                 self.registry.update_run(run.thread_id, execution_state="FAILED_FATAL", error_summary=f"{type(error).__name__}: {error}")
                 self.case_store.append(_CaseRecord(case.case_id, run.thread_id, "candidate-1", "FAILED_FATAL", error=f"{type(error).__name__}: {error}"))
+                if not isinstance(error, Exception):
+                    raise
         return self.progress()
 
     def resume_case(self, case_id: str, intent: Mapping[str, Any]) -> CampaignProgressV4:
@@ -229,6 +297,10 @@ class CampaignRunner:
         boundary that may append it and route the state patch in one operation.
         """
 
+        if not isinstance(intent, Mapping) or intent.get("action") not in _CAMPAIGN_REVIEW_ACTIONS:
+            raise ValueError("campaign review action must be APPROVE or AESTHETIC_OVERRIDE")
+        self.manifest.validate_integrity()
+        self.case_store.bind(self.manifest)
         cases = {case.case_id: case for case in self.manifest.cases}
         if case_id not in cases:
             raise ValueError("campaign case_id is not in the frozen manifest")
@@ -239,10 +311,15 @@ class CampaignRunner:
         if run is None or run.execution_state != "WAITING_HUMAN":
             raise ValueError("campaign resume requires a matching WAITING_HUMAN registry run")
         try:
-            self._record_outcome(cases[case_id], run, self.graph_driver.resume(run, intent))
+            self._record_outcome(
+                cases[case_id], run,
+                self.graph_driver.resume(run, intent, candidate_id=record.candidate_id),
+            )
         except BaseException as error:
             self.registry.update_run(run.thread_id, execution_state="FAILED_FATAL", error_summary=f"{type(error).__name__}: {error}")
             self.case_store.append(_CaseRecord(case_id, run.thread_id, record.candidate_id, "FAILED_FATAL", error=f"{type(error).__name__}: {error}"))
+            if not isinstance(error, Exception):
+                raise
         return self.progress()
 
     def progress(self) -> CampaignProgressV4:
@@ -254,6 +331,27 @@ class CampaignRunner:
             completed=sum(record.status == "COMPLETED" for record in latest),
             failed=sum(record.status in _TERMINAL - {"COMPLETED"} for record in latest),
         )
+
+    def shadow_bundle_for_case(self, case_id: str) -> Path:
+        """Return one completed, manifest-bound shadow bundle for comparison only."""
+
+        self.manifest.validate_integrity()
+        self.case_store.bind(self.manifest)
+        if case_id not in {case.case_id for case in self.manifest.cases}:
+            raise ValueError("campaign case_id is not in the frozen manifest")
+        record = self.case_store.latest().get(case_id)
+        if record is None or record.status != "COMPLETED" or not record.shadow_bundle_path:
+            raise ValueError("campaign case has no completed shadow bundle")
+        bundle = Path(record.shadow_bundle_path)
+        # This is a read-only accessor, but it must not hand Task 9 an unsafe
+        # path that was not still anchored by a valid ShadowManifest.
+        try:
+            ShadowManifestV4.model_validate_json(
+                self._read_regular_file(bundle, "shadow-manifest.json")
+            )
+        except Exception as error:
+            raise ValueError("campaign shadow bundle manifest is invalid") from error
+        return bundle
 
     @staticmethod
     def _read_regular_file(root: Path, relative: str) -> bytes:
@@ -292,6 +390,7 @@ class CampaignRunner:
     def collect_evidence(self) -> CampaignEvidenceV4:
         if self.attempt_ledger is None:
             raise ValueError("campaign evidence requires the same AttemptLedger used by the gateway")
+        self.case_store.bind(self.manifest)
         latest = self.case_store.latest()
         cases: list[dict[str, Any]] = []
         for case in self.manifest.cases:
@@ -299,13 +398,20 @@ class CampaignRunner:
             if record is None or record.status != "COMPLETED" or not record.shadow_bundle_path:
                 raise ValueError("campaign evidence requires every case to have a terminal shadow bundle")
             bundle = Path(record.shadow_bundle_path)
-            raw_manifest = self._read_regular_file(bundle, "shadow-manifest.json")
-            shadow = ShadowManifestV4.model_validate_json(raw_manifest)
+            try:
+                raw_manifest = self._read_regular_file(bundle, "shadow-manifest.json")
+                shadow = ShadowManifestV4.model_validate_json(raw_manifest)
+            except Exception as error:
+                raise ValueError("shadow manifest is invalid") from error
             if shadow.run_id != record.run_id or shadow.candidate_id != record.candidate_id or shadow.source_run_id != case.case_id:
                 raise ValueError("shadow manifest identity does not match its recorded campaign case")
             page_items = [(name, digest) for name, digest in shadow.page_sha256.items() if name.startswith("pages/")]
             if shadow.page_count != len(page_items) or not page_items:
                 raise ValueError("shadow manifest page_count does not match its rendered pages")
+            contact_sha256 = shadow.page_sha256.get("contact-sheet.png")
+            if contact_sha256 is None:
+                raise ValueError("shadow manifest does not bind its contact sheet")
+            self._read_hashed_file(bundle, "contact-sheet.png", contact_sha256)
             pages = []
             for name, digest in sorted(page_items):
                 self._read_hashed_file(bundle, name, digest)

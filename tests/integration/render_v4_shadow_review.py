@@ -149,8 +149,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--resume-case and --intent must be supplied together")
         if not os.environ.get("GEMINI_API_KEY"):
             parser.error("--campaign requires GEMINI_API_KEY before creating campaign state")
+        output_root = CampaignRunner._validated_output_root(args.output)
         campaign = load_campaign_manifest(args.manifest, quality_manifest_path=MANIFEST_PATH)
-        runner = CampaignRunner.production(campaign, output_root=args.output)
+        runner = CampaignRunner.production(campaign, output_root=output_root)
         if args.resume_case is None:
             progress = runner.start_pending_cases()
         else:

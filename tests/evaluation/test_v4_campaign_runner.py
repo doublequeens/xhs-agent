@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -113,29 +115,226 @@ def test_runner_resume_does_not_duplicate_finished_case(valid_manifest, tmp_path
     assert driver.starts_for("case-01") == 1
 
 
-def test_real_v4_sqlite_graph_waits_then_terminates_as_shadow(monkeypatch, tmp_path):
-    """The campaign's review boundary survives a real SQLite checkpoint hop."""
+def test_production_sets_the_g4_sixty_second_gateway_policy(monkeypatch, valid_manifest, tmp_path):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    observed = {}
+    monkeypatch.setattr("src.visual_ai.factory.get_v4_visual_llm_gateway", lambda **kwargs: observed.update(kwargs) or object())
+    monkeypatch.setattr("src.graph_v4.create_graph_v4", lambda **_kwargs: object())
+
+    runner = CampaignRunner.production(
+        valid_manifest, output_root=tmp_path / "campaign", registry_path=tmp_path / "runs.sqlite",
+        checkpoint_path=tmp_path / "checkpoints.sqlite",
+    )
+
+    assert observed["ledger"] is runner.attempt_ledger
+    assert observed["default_policy"].deadline_seconds == 60
+    assert observed["default_policy"].max_attempts == 3
+    runner.attempt_ledger.close()
+    runner.registry.close()
+
+
+@pytest.mark.parametrize(
+    "forbidden_root",
+    ["outputs/publish/nested", "data/chroma/nested", "data/xhs_memory.db/nested"],
+)
+def test_production_rejects_forbidden_output_before_creating_state(monkeypatch, valid_manifest, tmp_path, forbidden_root):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    registry_path = tmp_path / "runs.sqlite"
+    with pytest.raises(ValueError, match="forbidden"):
+        CampaignRunner.production(
+            valid_manifest, output_root=Path(forbidden_root), registry_path=registry_path,
+            checkpoint_path=tmp_path / "checkpoints.sqlite",
+        )
+    assert not registry_path.exists()
+
+
+def test_runner_rejects_changed_manifest_at_an_existing_campaign_root(valid_manifest, tmp_path):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+    from src.evaluation.v4_campaign import CampaignManifestV4
+
+    root = tmp_path / "campaign"
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    CampaignRunner(valid_manifest, registry=registry, graph_driver=FakeCampaignGraphDriver(waiting=True), output_root=root).start_pending_cases()
+    changed = CampaignManifestV4.create({
+        **valid_manifest.model_dump(mode="python", exclude={"canonical_sha256"}),
+        "campaign_id": "another-campaign",
+    })
+    with pytest.raises(ValueError, match="binding"):
+        CampaignRunner(changed, registry=registry, graph_driver=FakeCampaignGraphDriver(waiting=True), output_root=root).start_pending_cases()
+
+
+def test_driver_rejects_a_preexisting_checkpoint_before_start():
+    from src.evaluation.v4_campaign_runner import LangGraphCampaignDriver
+
+    class Graph:
+        def get_state(self, _config):
+            return SimpleNamespace(values={"workflow_version": "llm_scene_v3"}, next=())
+
+        def invoke(self, *_args, **_kwargs):
+            pytest.fail("must not invoke a preexisting checkpoint")
+
+    run = SimpleNamespace(thread_id="g4-campaign-case", workflow_version="llm_scene_v4", run_mode="shadow")
+    with pytest.raises(ValueError, match="checkpoint"):
+        LangGraphCampaignDriver(Graph()).start(run, {"run_id": run.thread_id})
+
+
+def _write_shadow_bundle(root: Path, *, run_id: str, candidate_id: str, source_run_id: str) -> Path:
+    from src.schemas.v4.publishing import ShadowManifestV4
+
+    root.mkdir(parents=True)
+    page = b"shadow-page"
+    contact = b"shadow-contact"
+    (root / "pages").mkdir()
+    (root / "pages" / "01-page-1.png").write_bytes(page)
+    (root / "contact-sheet.png").write_bytes(contact)
+    manifest = ShadowManifestV4.create(
+        run_id=run_id, candidate_id=candidate_id, revision_id="revision-1", source_run_id=source_run_id,
+        contract_sha256={"content_atom_set.json": "a" * 64},
+        page_sha256={
+            "pages/01-page-1.png": _sha256(page),
+            "contact-sheet.png": _sha256(contact),
+        }, page_count=1,
+    )
+    (root / "shadow-manifest.json").write_text(
+        json.dumps(manifest.model_dump(mode="json")), encoding="utf-8"
+    )
+    return root
+
+
+def _terminal_runner(valid_manifest, tmp_path):
+    from src.evaluation.v4_campaign_runner import CampaignRunner, _CaseRecord
+    from src.visual_runtime.attempt_ledger import AttemptLedger
+
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    ledger = AttemptLedger(tmp_path / "attempts.sqlite")
+    runner = CampaignRunner(valid_manifest, registry=registry, graph_driver=object(), output_root=tmp_path / "campaign", attempt_ledger=ledger)
+    runner.case_store.bind(valid_manifest)
+    for case in valid_manifest.cases:
+        run_id = runner.thread_id(case)
+        bundle = _write_shadow_bundle(tmp_path / "shadows" / case.case_id, run_id=run_id, candidate_id="candidate-1", source_run_id=case.case_id)
+        runner.case_store.append(_CaseRecord(case.case_id, run_id, "candidate-1", "COMPLETED", str(bundle)))
+    return runner, ledger
+
+
+def test_collect_evidence_uses_the_terminal_projection_for_open_attempts(valid_manifest, tmp_path):
+    from src.schemas.v4.runtime import AttemptStarted, canonical_json
+
+    runner, ledger = _terminal_runner(valid_manifest, tmp_path)
+    first = valid_manifest.cases[0]
+    started = ledger.start(AttemptStarted(
+        run_id=runner.thread_id(first), workflow_version="llm_scene_v4", run_mode="shadow",
+        candidate_id="candidate-1", revision_id="revision-1", parent_revision_id=None,
+        node="visual_critic", page_ids=("page-1",), operation_kind="critic", attempt_number=1,
+        request_fingerprint="b" * 64, started_at=datetime(2026, 9, 5, tzinfo=UTC),
+        deadline_at=datetime(2026, 9, 5, 0, 1, tzinfo=UTC),
+    ))
+
+    evidence = runner.collect_evidence()
+
+    attempt = evidence.cases[0].attempts[0]
+    assert attempt.attempt_id == started.attempt_id
+    assert attempt.projection_sha256 == _sha256(canonical_json(ledger.projection(started.attempt_id).model_dump(mode="json")).encode())
+    ledger.close()
+
+
+@pytest.mark.parametrize("target", ["contact-sheet.png", "shadow-manifest.json"])
+def test_collect_evidence_rejects_tampered_terminal_shadow_files(valid_manifest, tmp_path, target):
+    runner, ledger = _terminal_runner(valid_manifest, tmp_path)
+    record = runner.case_store.latest()[valid_manifest.cases[0].case_id]
+    Path(record.shadow_bundle_path, target).write_bytes(b"tampered")
+
+    with pytest.raises(Exception):
+        runner.collect_evidence()
+    ledger.close()
+
+
+def test_runner_rejects_visible_copy_edit_before_resuming_graph(valid_manifest, tmp_path):
+    from src.evaluation.v4_campaign_runner import CampaignRunner, _CaseRecord
+
+    class Driver:
+        def resume(self, *_args, **_kwargs):
+            pytest.fail("campaign graph must not resume a visible-copy edit")
+
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    runner = CampaignRunner(valid_manifest, registry=registry, graph_driver=Driver(), output_root=tmp_path / "campaign")
+    case = valid_manifest.cases[0]
+    run = registry.create_run(
+        runner.thread_id(case), workflow_version="llm_scene_v4", run_mode="shadow", execution_state="WAITING_HUMAN"
+    )
+    runner.case_store.bind(valid_manifest)
+    runner.case_store.append(_CaseRecord(case.case_id, run.thread_id, "candidate-1", "WAITING_HUMAN"))
+
+    with pytest.raises(ValueError, match="campaign review action"):
+        runner.resume_case(case.case_id, {"action": "VISIBLE_COPY_EDIT"})
+
+
+def test_runner_records_then_reraises_process_control_exception(valid_manifest, tmp_path):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    class Driver:
+        def start(self, *_args):
+            raise KeyboardInterrupt("stop")
+
+    runner = CampaignRunner(
+        valid_manifest, registry=RunRegistry(tmp_path / "runs.sqlite"), graph_driver=Driver(), output_root=tmp_path / "campaign"
+    )
+    with pytest.raises(KeyboardInterrupt):
+        runner.start_pending_cases()
+    records = runner.case_store.latest()
+    assert records["case-01"].status == "FAILED_FATAL"
+    assert set(records) == {"case-01"}
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
+def test_runner_real_sqlite_driver_waits_then_terminates_as_shadow(monkeypatch, valid_manifest, tmp_path):
+    """The runner itself crosses a real SQLite Human Review checkpoint hop."""
 
     from langgraph.checkpoint.sqlite import SqliteSaver
-    from langgraph.types import Command
 
     from src.checkpoint_serde import checkpoint_serializer
+    from src.evaluation.v4_campaign_runner import CampaignRunner, LangGraphCampaignDriver
     from src.graph_v4 import create_graph_v4
     from tests.integration.v4_harness import V4Harness
 
-    harness = V4Harness(monkeypatch, tmp_path, thread_id="campaign-sqlite-run")
+    thread_id = f"g4-{valid_manifest.campaign_id}-case-01"
+    harness = V4Harness(monkeypatch, tmp_path, thread_id=thread_id)
     harness._install_stubs(critic_passes=True)
     connection = sqlite3.connect(tmp_path / "checkpoints.sqlite", check_same_thread=False)
     saver = SqliteSaver(connection, serde=checkpoint_serializer())
     saver.setup()
     graph = create_graph_v4(checkpointer=saver)
-    config = harness.config()
+    monkeypatch.setattr(
+        "src.graph_v4.build_campaign_initial_state",
+        lambda case, *, thread_id: {
+            **harness.initial_state("shadow"),
+            "run_id": thread_id,
+            "workflow_version": "llm_scene_v4",
+            "source_run_id": case.case_id,
+        },
+    )
 
-    graph.invoke(harness.initial_state("shadow"), config)
-    assert graph.get_state(config).next == ("human_review",)
-    graph.invoke(Command(resume={"intent": {"action": "APPROVE"}}), config)
-    values = graph.get_state(config).values
-    assert graph.get_state(config).next == ()
+    real = LangGraphCampaignDriver(graph)
+
+    class Driver:
+        def start(self, run, initial_state):
+            return real.start(run, initial_state) if initial_state["source_run_id"] == "case-01" else {"status": "WAITING_HUMAN"}
+
+        def resume(self, run, intent, *, candidate_id):
+            return real.resume(run, intent, candidate_id=candidate_id)
+
+    runner = CampaignRunner(
+        valid_manifest, registry=RunRegistry(tmp_path / "runs.sqlite"), graph_driver=Driver(), output_root=tmp_path / "campaign"
+    )
+    progress = runner.start_pending_cases()
+    assert progress.waiting_human == 10, runner.registry.get_by_thread_id(thread_id)
+    assert graph.get_state(harness.config()).next == ("human_review",)
+    assert runner.resume_case("case-01", {"action": "APPROVE"}).completed == 1
+    values = graph.get_state(harness.config()).values
+    assert graph.get_state(harness.config()).next == ()
     assert values["current_node"] == "SHADOW_ARTIFACT_WRITER"
     assert Path(values["shadow_bundle_path"]).is_dir()
     connection.close()
