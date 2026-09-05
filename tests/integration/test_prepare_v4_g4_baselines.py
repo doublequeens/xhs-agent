@@ -257,3 +257,37 @@ def test_cli_rejects_forbidden_production_output_before_reading_sources(tmp_path
 
     assert "forbidden" in capsys.readouterr().err
     assert not forbidden.exists()
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [".", "..", "<absolute>", "../escaped-case", "nested/case", r"nested\case"],
+)
+def test_cli_rejects_unsafe_case_id_before_sources_or_filesystem_writes(
+    case_id, tmp_path, capsys
+):
+    script = _load_script()
+    escaped = tmp_path / "escaped-case"
+    case_id = str(escaped) if case_id == "<absolute>" else case_id
+    input_path = tmp_path / "baseline-sources.json"
+    input_path.write_text(
+        json.dumps(
+            [
+                {
+                    "case_id": case_id if number == 1 else f"case-{number:02d}",
+                    "source_package": f"missing-source-{number}.json",
+                    "publish_bundle": f"missing-bundle-{number}",
+                }
+                for number in range(1, 11)
+            ]
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "campaign"
+
+    with pytest.raises(SystemExit):
+        script.main(["--input", str(input_path), "--output", str(output)])
+
+    assert "case_id" in capsys.readouterr().err
+    assert not output.exists()
+    assert not escaped.exists()

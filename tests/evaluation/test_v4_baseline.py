@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from src.evaluation.v4_campaign import load_campaign_manifest
+from src.evaluation.v4_campaign import CampaignCaseV4, load_campaign_manifest
 
 
 def _sha256_file(path: Path) -> str:
@@ -23,6 +23,33 @@ def _artifact_helpers():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _campaign_cases(tmp_path: Path, count: int = 10) -> list[CampaignCaseV4]:
+    cases = []
+    for number in range(1, count + 1):
+        cases.append(
+            CampaignCaseV4.create(
+                {
+                    "case_id": f"case-{number:02d}",
+                    "domain": "beauty",
+                    "subdomain": "skincare",
+                    "topic_fingerprint": f"{number:064x}",
+                    "source_contract_path": str(tmp_path / f"case-{number:02d}" / "source.json"),
+                    "source_contract_sha256": "a" * 64,
+                    "baseline_bundle_path": str(tmp_path / f"case-{number:02d}"),
+                    "baseline_manifest_sha256": "b" * 64,
+                    "baseline_pages": [
+                        {
+                            "page_id": "page-1",
+                            "path": str(tmp_path / f"case-{number:02d}" / "page.png"),
+                            "sha256": "c" * 64,
+                        }
+                    ],
+                }
+            )
+        )
+    return cases
 
 
 @pytest.fixture
@@ -142,3 +169,141 @@ def test_freezer_output_can_be_used_by_campaign_loader(v3_source, tmp_path):
         / "quality_manifest.json",
     )
     assert len(loaded.cases) == 10
+
+
+@pytest.mark.parametrize(
+    "unsafe_case_id",
+    [".", "..", "/absolute-case", "nested/case", r"nested\case"],
+)
+def test_freezer_rejects_unsafe_case_id_before_creating_destination(
+    unsafe_case_id, v3_source, tmp_path
+):
+    from src.evaluation.v4_baseline import freeze_baseline_case
+
+    destination = tmp_path / "baseline" / "case"
+    with pytest.raises(ValueError, match="case_id"):
+        freeze_baseline_case(
+            case_id=unsafe_case_id,
+            source_package=v3_source.publish_package,
+            publish_bundle=v3_source.publish_bundle,
+            destination=destination,
+        )
+
+    assert not destination.exists()
+
+
+def test_freezer_rejects_static_symlink_inside_publish_bundle(v3_source, tmp_path):
+    from src.evaluation.v4_baseline import freeze_baseline_case
+
+    contact = v3_source.publish_bundle / "contact-sheet.png"
+    outside = tmp_path / "outside-contact.png"
+    outside.write_bytes(contact.read_bytes())
+    contact.unlink()
+    contact.symlink_to(outside)
+    destination = tmp_path / "baseline" / "case-01"
+
+    with pytest.raises(ValueError, match="symlink|unreadable|unstable"):
+        freeze_baseline_case(
+            case_id="case-01",
+            source_package=v3_source.publish_package,
+            publish_bundle=v3_source.publish_bundle,
+            destination=destination,
+        )
+
+    assert not destination.exists()
+
+
+def test_freezer_rejects_file_substitution_during_descriptor_read(
+    v3_source, monkeypatch, tmp_path
+):
+    from src.evaluation import v4_baseline as baseline_module
+
+    attestation = v3_source.publish_bundle / "publish-attestation.json"
+    original_entry = tmp_path / "original-attestation.json"
+    substitute = tmp_path / "substitute-attestation.json"
+    substitute.write_bytes(attestation.read_bytes())
+    original_read = baseline_module.os.read
+    swapped = False
+
+    def racing_read(descriptor: int, size: int) -> bytes:
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            attestation.rename(original_entry)
+            attestation.symlink_to(substitute)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(baseline_module.os, "read", racing_read)
+    destination = tmp_path / "baseline" / "case-01"
+    with pytest.raises(ValueError, match="changed|symlink|unreadable|unstable"):
+        baseline_module.freeze_baseline_case(
+            case_id="case-01",
+            source_package=v3_source.publish_package,
+            publish_bundle=v3_source.publish_bundle,
+            destination=destination,
+        )
+
+    assert swapped is True
+    assert not destination.exists()
+
+
+def test_freezer_validates_campaign_case_before_promoting_colon_page_id(
+    v3_source, monkeypatch, tmp_path
+):
+    from src.evaluation import v4_baseline as baseline_module
+
+    helpers = _artifact_helpers()
+    render = helpers._contracts(tmp_path / "render")["render_manifest"]
+    first_page = render.pages[0].model_copy(update={"page_id": "page:1"})
+    invalid_render = render.model_copy(update={"pages": (first_page, *render.pages[1:])})
+    pages = [
+        (f"pages/{page.sequence:02d}-{page.page_id}.png", f"page-{page.sequence}".encode())
+        for page in invalid_render.pages
+    ]
+    monkeypatch.setattr(
+        baseline_module,
+        "_validate_v3_bundle",
+        lambda *_args, **_kwargs: (invalid_render, pages, b"contact"),
+    )
+    destination = tmp_path / "baseline" / "case-01"
+
+    with pytest.raises(ValueError, match="cannot contain ':'"):
+        baseline_module.freeze_baseline_case(
+            case_id="case-01",
+            source_package=v3_source.publish_package,
+            publish_bundle=v3_source.publish_bundle,
+            destination=destination,
+        )
+
+    assert not destination.exists()
+
+
+def test_campaign_manifest_competing_writer_is_never_overwritten(monkeypatch, tmp_path):
+    from src.evaluation import v4_baseline as baseline_module
+
+    destination = tmp_path / "campaign" / "campaign-manifest.json"
+    competitor = b"competing writer"
+    real_promote = baseline_module._rename_no_replace
+
+    def competing_promote(staging: Path, target: Path) -> None:
+        target.write_bytes(competitor)
+        real_promote(staging, target)
+
+    monkeypatch.setattr(baseline_module, "_rename_no_replace", competing_promote)
+    with pytest.raises(ValueError, match="already exists"):
+        baseline_module.write_campaign_manifest(
+            "campaign", _campaign_cases(tmp_path), destination
+        )
+
+    assert destination.read_bytes() == competitor
+    assert not tuple(destination.parent.glob(".*.staging"))
+
+
+def test_invalid_campaign_manifest_does_not_create_destination_parent(tmp_path):
+    from src.evaluation.v4_baseline import write_campaign_manifest
+
+    destination = tmp_path / "not-created" / "campaign-manifest.json"
+    with pytest.raises(ValueError, match="at least 10"):
+        write_campaign_manifest("campaign", _campaign_cases(tmp_path, count=9), destination)
+
+    assert not destination.parent.exists()

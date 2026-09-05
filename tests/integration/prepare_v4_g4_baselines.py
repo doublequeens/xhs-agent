@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.evaluation.v4_baseline import (  # noqa: E402
     _rename_no_replace,
+    _validate_case_id_component,
     freeze_baseline_case,
     write_campaign_manifest,
 )
@@ -124,6 +125,10 @@ def _validated_entries(input_path: Path, parser: argparse.ArgumentParser) -> lis
             )
         if any(type(entry[key]) is not str or not entry[key] for key in entry):
             parser.error(f"entry {index} values must be non-empty strings")
+        try:
+            _validate_case_id_component(entry["case_id"])
+        except ValueError as error:
+            parser.error(str(error))
         if entry["case_id"] in seen_case_ids:
             parser.error(f"duplicate case_id: {entry['case_id']}")
         seen_case_ids.add(entry["case_id"])

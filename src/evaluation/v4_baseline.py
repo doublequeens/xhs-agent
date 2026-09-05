@@ -64,32 +64,109 @@ def _json(raw: bytes, label: str) -> dict[str, Any]:
     return value
 
 
-def _regular_file(root: Path, relative: str, *, label: str) -> tuple[Path, bytes]:
-    """Read a regular no-follow file beneath one real bundle directory."""
+def _validate_case_id_component(case_id: str) -> str:
+    """Validate the case identity before it can become a directory name."""
 
-    try:
-        root_info = root.lstat()
-    except OSError as error:
-        raise ValueError("publish bundle is missing") from error
-    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
-        raise ValueError("publish bundle must be a real directory")
+    if type(case_id) is not str or not case_id:
+        raise ValueError("case_id must be one non-empty filename component")
+    if (
+        case_id in {".", ".."}
+        or Path(case_id).is_absolute()
+        or "/" in case_id
+        or "\\" in case_id
+    ):
+        raise ValueError("case_id must be one safe filename component")
+    campaign_page_key(case_id, "page")
+    return case_id
+
+
+def _regular_file(root: Path, relative: str, *, label: str) -> tuple[Path, bytes]:
+    """Read beneath a bundle through retained descriptor-relative no-follow opens."""
+
     candidate = Path(relative)
-    if candidate.is_absolute() or ".." in candidate.parts:
+    if (
+        candidate.is_absolute()
+        or not candidate.parts
+        or any(part in {"", ".", ".."} or "\\" in part for part in candidate.parts)
+    ):
         raise ValueError(f"{label} escapes the publish bundle")
-    current = root
-    for index, part in enumerate(candidate.parts):
-        current = current / part
-        try:
-            info = current.lstat()
-        except OSError as error:
-            raise ValueError(f"{label} is missing") from error
-        if stat.S_ISLNK(info.st_mode):
-            raise ValueError(f"{label} cannot traverse a symlink")
-        if index < len(candidate.parts) - 1 and not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f"{label} has a non-directory parent")
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"{label} must be a regular file")
-    return current, current.read_bytes()
+    root = Path(os.path.abspath(os.fspath(root)))
+    directory_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    owned_fds: list[int] = []
+    file_fd: int | None = None
+    primary: BaseException | None = None
+    try:
+        root_fd = os.open(os.path.sep, directory_flags)
+        owned_fds.append(root_fd)
+        current_fd = root_fd
+        for component in root.parts[1:]:
+            child_fd = os.open(component, directory_flags, dir_fd=current_fd)
+            if not stat.S_ISDIR(os.fstat(child_fd).st_mode):
+                os.close(child_fd)
+                raise ValueError("publish bundle must be a real directory")
+            owned_fds.append(child_fd)
+            current_fd = child_fd
+        for component in candidate.parts[:-1]:
+            child_fd = os.open(component, directory_flags, dir_fd=current_fd)
+            if not stat.S_ISDIR(os.fstat(child_fd).st_mode):
+                os.close(child_fd)
+                raise ValueError(f"{label} has a non-directory parent")
+            owned_fds.append(child_fd)
+            current_fd = child_fd
+
+        leaf = candidate.parts[-1]
+        file_fd = os.open(leaf, file_flags, dir_fd=current_fd)
+        before = os.fstat(file_fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(file_fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        after = os.fstat(file_fd)
+        entry = os.stat(leaf, dir_fd=current_fd, follow_symlinks=False)
+        if (
+            (before.st_dev, before.st_ino, before.st_size)
+            != (after.st_dev, after.st_ino, after.st_size)
+            or (entry.st_dev, entry.st_ino) != (after.st_dev, after.st_ino)
+            or not stat.S_ISREG(entry.st_mode)
+        ):
+            raise ValueError(f"{label} changed during descriptor read")
+        raw = b"".join(chunks)
+        if len(raw) != after.st_size:
+            raise ValueError(f"{label} changed size during descriptor read")
+        return root / candidate, raw
+    except BaseException as error:
+        primary = error
+        if isinstance(error, OSError):
+            if error.errno == errno.ELOOP:
+                raise ValueError(f"{label} cannot traverse a symlink") from error
+            raise ValueError(f"{label} is missing, unreadable, or unstable") from error
+        raise
+    finally:
+        close_errors: list[OSError] = []
+        if file_fd is not None:
+            try:
+                os.close(file_fd)
+            except OSError as error:
+                close_errors.append(error)
+        for descriptor in reversed(owned_fds):
+            try:
+                os.close(descriptor)
+            except OSError as error:
+                close_errors.append(error)
+        if close_errors:
+            if primary is not None:
+                primary.add_note(f"descriptor cleanup failed: {close_errors[0]}")
+            else:
+                raise ValueError(f"{label} descriptor cleanup failed") from close_errors[0]
 
 
 def _validate_content_lock(lock_raw: dict[str, Any], source: Mapping[str, Any]) -> ContentLock:
@@ -211,7 +288,7 @@ def freeze_baseline_case(*, case_id: str, source_package: Mapping[str, Any], pub
 
     if not isinstance(source_package, Mapping):
         raise TypeError("source_package must be a mapping")
-    campaign_page_key(case_id, "page")
+    _validate_case_id_component(case_id)
     source = dict(source_package)
     try:
         profile = resolve_publish_package_profile(source)
@@ -224,40 +301,28 @@ def freeze_baseline_case(*, case_id: str, source_package: Mapping[str, Any], pub
     destination = Path(destination)
     if destination.exists():
         raise ValueError(f"baseline destination already exists: {destination}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.staging"
-    try:
-        staging.mkdir()
-        source_path = staging / "source-contract.json"
-        source_bytes = json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        source_path.write_bytes(source_bytes)
-        pages_root = staging / "pages"
-        pages_root.mkdir()
-        baseline_pages: list[dict[str, str]] = []
-        for page, (relative, data) in zip(render.pages, pages, strict=True):
-            target = pages_root / Path(relative).name
-            target.write_bytes(data)
-            baseline_pages.append({"page_id": page.page_id, "path": f"pages/{target.name}", "sha256": _sha256(data)})
-        contact_path = staging / "contact-sheet.png"
-        contact_path.write_bytes(contact)
-        manifest = {
-            "case_id": case_id,
-            "workflow_version": "llm_scene_v3",
-            "domain": "beauty",
-            "subdomain": "skincare",
-            "profile_version": source["profile_version"],
-            "source_contract_sha256": _sha256(source_bytes),
-            "contact_sheet": {"path": "contact-sheet.png", "sha256": _sha256(contact)},
-            "pages": baseline_pages,
-        }
-        manifest_bytes = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        (staging / "baseline-manifest.json").write_bytes(manifest_bytes)
-        _rename_no_replace(staging, destination)
-    except BaseException:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        raise
-    return CampaignCaseV4.create({
+    source_bytes = json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    baseline_pages: list[dict[str, str]] = []
+    for page, (relative, data) in zip(render.pages, pages, strict=True):
+        baseline_pages.append(
+            {
+                "page_id": page.page_id,
+                "path": f"pages/{Path(relative).name}",
+                "sha256": _sha256(data),
+            }
+        )
+    manifest = {
+        "case_id": case_id,
+        "workflow_version": "llm_scene_v3",
+        "domain": "beauty",
+        "subdomain": "skincare",
+        "profile_version": source["profile_version"],
+        "source_contract_sha256": _sha256(source_bytes),
+        "contact_sheet": {"path": "contact-sheet.png", "sha256": _sha256(contact)},
+        "pages": baseline_pages,
+    }
+    manifest_bytes = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    case = CampaignCaseV4.create({
         "case_id": case_id, "domain": "beauty", "subdomain": "skincare",
         "topic_fingerprint": _topic_fingerprint(source),
         "source_contract_path": str(destination / "source-contract.json"),
@@ -269,6 +334,26 @@ def freeze_baseline_case(*, case_id: str, source_package: Mapping[str, Any], pub
             for page in baseline_pages
         ],
     })
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.staging"
+    try:
+        staging.mkdir()
+        source_path = staging / "source-contract.json"
+        source_path.write_bytes(source_bytes)
+        pages_root = staging / "pages"
+        pages_root.mkdir()
+        for baseline_page, (_, data) in zip(baseline_pages, pages, strict=True):
+            target = staging / baseline_page["path"]
+            target.write_bytes(data)
+        contact_path = staging / "contact-sheet.png"
+        contact_path.write_bytes(contact)
+        (staging / "baseline-manifest.json").write_bytes(manifest_bytes)
+        _rename_no_replace(staging, destination)
+    except BaseException:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return case
 
 
 def write_campaign_manifest(campaign_id: str, cases: Sequence[CampaignCaseV4], destination: Path) -> Path:
@@ -281,10 +366,26 @@ def write_campaign_manifest(campaign_id: str, cases: Sequence[CampaignCaseV4], d
         "cases": [case.model_dump(mode="json") for case in cases],
     })
     destination = Path(destination)
-    if destination.exists():
+    if destination.exists() or destination.is_symlink():
         raise ValueError(f"campaign manifest already exists: {destination}")
+    manifest_bytes = json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    staging = destination.parent / f".{destination.name}.{uuid.uuid4().hex}.staging"
+    try:
+        descriptor = os.open(
+            staging,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(manifest_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _rename_no_replace(staging, destination)
+    except BaseException:
+        if staging.exists() or staging.is_symlink():
+            staging.unlink()
+        raise
     return destination
 
 
