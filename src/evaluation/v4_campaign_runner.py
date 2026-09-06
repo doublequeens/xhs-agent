@@ -192,6 +192,12 @@ class CampaignRunner:
 
         manifest.validate_integrity()
         root = cls._validated_output_root(output_root)
+        registry_path = cls._validated_campaign_state_path(
+            registry_path, label="campaign registry path"
+        )
+        checkpoint_path = cls._validated_campaign_state_path(
+            checkpoint_path, label="campaign checkpoint path"
+        )
         if not os.environ.get("GEMINI_API_KEY"):
             raise ValueError("GEMINI_API_KEY is required before starting a G4 campaign")
         from src.graph_v4 import create_graph_v4
@@ -216,11 +222,89 @@ class CampaignRunner:
             attempt_ledger=ledger,
         )
 
+    @classmethod
+    def existing(
+        cls,
+        manifest: CampaignManifestV4,
+        *,
+        output_root: Path,
+        registry_path: Path = Path("data/agent_runs.sqlite"),
+    ) -> "CampaignRunner":
+        """Reopen durable campaign evidence without a graph, gateway, or secret."""
+
+        manifest.validate_integrity()
+        root = cls._validated_output_root(output_root)
+        registry_path = cls._validated_campaign_state_path(
+            registry_path, label="campaign registry path"
+        )
+        try:
+            root_info = root.lstat()
+            registry_info = registry_path.lstat()
+            binding_info = (root / "campaign-binding.json").lstat()
+            events_info = (root / "case-events.jsonl").lstat()
+        except OSError as error:
+            raise ValueError("existing campaign state is incomplete") from error
+        if (
+            stat.S_ISLNK(root_info.st_mode)
+            or not stat.S_ISDIR(root_info.st_mode)
+            or stat.S_ISLNK(registry_info.st_mode)
+            or not stat.S_ISREG(registry_info.st_mode)
+            or stat.S_ISLNK(binding_info.st_mode)
+            or not stat.S_ISREG(binding_info.st_mode)
+            or stat.S_ISLNK(events_info.st_mode)
+            or not stat.S_ISREG(events_info.st_mode)
+        ):
+            raise ValueError("existing campaign state must use real files and directories")
+        registry = RunRegistry(registry_path)
+        try:
+            ledger = AttemptLedger(registry_path, result_root=root / "attempt-results")
+            runner = cls(
+                manifest,
+                registry=registry,
+                graph_driver=None,
+                output_root=root,
+                attempt_ledger=ledger,
+            )
+            runner.case_store.bind(manifest)
+            if not runner.case_store.latest():
+                raise ValueError("existing campaign state contains no case evidence")
+            return runner
+        except BaseException:
+            registry.close()
+            if "ledger" in locals():
+                ledger.close()
+            raise
+
+    def close(self) -> None:
+        """Close the independent registry and ledger handles opened by a runner."""
+
+        errors: list[BaseException] = []
+        if self.attempt_ledger is not None:
+            try:
+                self.attempt_ledger.close()
+            except BaseException as error:
+                errors.append(error)
+        try:
+            self.registry.close()
+        except BaseException as error:
+            errors.append(error)
+        if errors:
+            primary = RuntimeError("campaign runner resources did not close cleanly")
+            for error in errors:
+                primary.add_note(str(error))
+            raise primary
+
     @staticmethod
     def _validated_output_root(output_root: Path) -> Path:
+        return CampaignRunner._validated_campaign_state_path(
+            output_root, label="campaign output root"
+        )
+
+    @staticmethod
+    def _validated_campaign_state_path(path: Path, *, label: str) -> Path:
         try:
-            root = Path(output_root).resolve(strict=False)
-            repository_root = Path(__file__).resolve().parents[2]
+            root = Path(path).resolve(strict=False)
+            repository_root = CampaignRunner._repository_root()
             forbidden_roots = tuple(
                 (repository_root / relative).resolve(strict=False)
                 for relative in (
@@ -230,10 +314,16 @@ class CampaignRunner:
                 )
             )
         except (OSError, RuntimeError) as error:
-            raise ValueError("campaign output root is unresolvable") from error
+            raise ValueError(f"{label} is unresolvable") from error
         if any(root == forbidden or root.is_relative_to(forbidden) for forbidden in forbidden_roots):
-            raise ValueError("campaign output root is a forbidden production store or descendant")
+            raise ValueError(f"{label} is a forbidden production store or descendant")
         return root
+
+    @staticmethod
+    def _repository_root() -> Path:
+        """Return the checked-out repository root used for protected-state guards."""
+
+        return Path(__file__).resolve().parents[2]
 
     def thread_id(self, case: CampaignCaseV4) -> str:
         return f"g4-{self.manifest.campaign_id}-{case.case_id}"

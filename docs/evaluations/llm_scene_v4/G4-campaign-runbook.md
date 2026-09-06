@@ -1,182 +1,219 @@
 # G4 Shadow 盲评战役运行手册
 
-> 状态：待执行。本手册是 G4 门的唯一操作规程；战役产物（图片、模型 payload、盲评原始记录）
-> 一律不入库，只有人工复审后的脱敏聚合报告才提交到本目录。
-> 预声明阈值（调用方不可放宽）：`tests/fixtures/llm_scene_v4/quality_manifest.json` 的 `campaign` 节
-> —— ≥10 个互异 beauty/skincare 主题、≥75 页、v4 better-or-equal ≥0.80、
-> 每候选 ≤14 次视觉模型尝试、≤2 轮审美修订、单请求 ≤60000ms、零 critical 人工回归。
+> 状态：工具已就绪，真实战役尚未执行。G4 会消耗 Gemini/素材 provider 配额；只有项目所有者明确批准
+> campaign ID、case 范围和 provider 后，才可执行真实 start/resume。离线 fixture、自动化测试或工具就绪
+> 都不等于真实 G4 通过或人工批准。
 
-## 0. 前置条件
+预声明阈值只从 `tests/fixtures/llm_scene_v4/quality_manifest.json` 读取，命令行不能覆盖：
 
-1. **人工批准**：战役消耗真实 Gemini/Pexels 配额，开始前需项目所有者明确批准本次运行。
-2. **环境**：Python 3.12 环境已 `pip install -r requirements.txt` 并 `playwright install chromium`；
-   shell 已加载 `GEMINI_API_KEY`（视觉链必需）、`PEXELS_API_KEY`/`UNSPLASH_ACCESS_KEY`（如该主题需要外部素材）。
-3. **基线绿**：`pytest -q` 全套离线通过（当前基线 `2172 passed, 3 skipped`）。
-4. **工作目录**：在 worktree 根目录操作；准备战役工作区（不入库）：
-   ```bash
-   export CAMPAIGN=<日期-批次号>          # 例 2026-08-28-run1
-   mkdir -p outputs/campaign/$CAMPAIGN/{blind,decisions,raw}
-   ```
-5. **语料完整性**：`python -c "from src.evaluation import load_quality_manifest; from pathlib import Path; load_quality_manifest(Path('tests/fixtures/llm_scene_v4/quality_manifest.json'))"` 通过。
+- 至少 10 个互异 `beauty/skincare` 主题；
+- 至少 75 张 v4 页面；
+- carousel 级 v4 better-or-equal 比例至少 `0.80`；
+- 每个 candidate 最多 14 次模型尝试、最多 2 轮审美修订；
+- 每次请求最多 `60000ms`，且 Attempt Ledger 有终局清理事件；
+- 零 v4 critical regression；
+- Critic calibration 通过且重复判定稳定。
 
-## 1. 准备 10 个 v3 源 run
-
-每个主题需要一个**已完成**的 v3 run 作为 shadow 源（`--shadow-v4-from` 只读其 assembler 副本）。
+以下示例统一使用：
 
 ```bash
-# 主题清单（互异、均为 beauty/skincare）预先登记到 outputs/campaign/$CAMPAIGN/topics.txt，每行：
-# <topic_id>\t<focus_keyword>
-# 例：t01  夏季防晒
+export G4_ROOT="outputs/campaign/2026-09-06-g4-01"
+export G4_MANIFEST="$G4_ROOT/campaign-manifest.json"
+export G4_REGISTRY="data/agent_runs.sqlite"
 ```
 
-对每个主题运行 v3 生产直到完成（可分多次 `--resume`）：
+`outputs/publish/`、`data/xhs_memory.db`、`data/chroma` 及其子路径永远不能作为 campaign 输出。
 
-```bash
-python main.py --new --domain beauty --subdomain skincare \
-  --focus_keyword "<focus_keyword>" --provider glm
-# 记录打印的 run 编号/完整 thread ID 到 topics.txt 行尾
+## 1. 冻结已批准的 v3 基线
+
+准备仓库外或忽略目录内的 `baseline-sources.json`。每项必须包含安全的 `case_id`、已完成且批准的
+v3 `run_id`，以及对应的已验证 publish bundle；也可在受控测试中用 `source_package` 代替 `run_id`。
+至少 10 项，case/topic 必须互异。
+
+```json
+[
+  {
+    "case_id": "case-01",
+    "run_id": "exact-v3-thread-id",
+    "publish_bundle": "path/to/exact-v3-publish-bundle"
+  }
+]
 ```
 
-已有符合条件的完成态 v3 run 可直接复用（`--runs` 查询），无需重跑。
-
-## 2. 派生并跑完 v4 shadow run（每主题一次）
+一次性冻结，目标目录必须不存在：
 
 ```bash
-python main.py --shadow-v4-from <v3_run_id>
+python tests/integration/prepare_v4_g4_baselines.py \
+  --input baseline-sources.json \
+  --output "$G4_ROOT" \
+  --checkpoint-path checkpoints.sqlite
 ```
 
-该命令创建链接的 v4 shadow run 并进入 v4 链。到达 Human Review 中断（`WAITING_HUMAN`）后：
+该命令重验 v3 完成/批准状态、source contract、publish attestation、页面和 contact sheet 字节，生成
+不可变 baseline 目录与 `campaign-manifest.json`。不要手工改写冻结文件或 manifest。
+
+## 2. 显式启动或恢复 v4 shadow cases
+
+只有本节会构造真实 gateway 并要求 `GEMINI_API_KEY`。首次启动所有尚未登记的 case：
 
 ```bash
-python main.py --review-materialize <new_thread_id>   # 验证并打印本地 review/index.html 的 file:// URI
-python main.py --review-show <new_thread_id>          # 打开 file:// review/index.html 人工查看
-python main.py --review-submit <new_thread_id> --review-intent intent.json   # 提交决定
-python main.py --review-verify <new_thread_id> --review-reference reference.json  # 重开决定与全部绑定字节
-python main.py --resume <new_thread_id>
+python tests/integration/render_v4_shadow_review.py \
+  --campaign \
+  --manifest "$G4_MANIFEST" \
+  --output "$G4_ROOT" \
+  --registry-path "$G4_REGISTRY"
 ```
 
-- 本地 review CLI 对处于精确 `WAITING_HUMAN/awaiting_review` 的 v4 `production` 和 `shadow` run
-  都可用；它仍只接受 checkpoint 中的外部 workspace 引用，且所有决定保持 append-only 并在恢复前重验。
-- intent.json 由战役协议规定统一动作：**APPROVE**（Q4 通过时）或 **AESTHETIC_OVERRIDE**（仅当审核者
-  接受该页审美缺陷且给出 ≥8 字实质理由）。**禁止**在本战役中使用 REQUEST_REVISION /
-  REJECT_OR_REPLACE_ASSET / VISIBLE_COPY_EDIT——它们会改变可比性；若发生，该主题作废重跑。
-- run 以 `SHADOW_ARTIFACT_WRITER` 终端结束；bundle 落在 `outputs/shadow/<date>-shadow-<run>-<rev>/`。
-- 记录每个 shadow run 的：thread ID、bundle 路径、`--review-verify` 输出、
-  revision_history 长度（`data/agent_runs.sqlite` 的 checkpoint state）。
-
-**作废与重试**：v4 图内 `VisualExecutionInterrupted`（候选耗尽）计为该主题失败一次；允许换新候选
-重跑（`--shadow-v4-from` 同一源），失败详情记入 raw/。同一主题最多 2 次重跑。
-
-## 3. 收集预算证据（attempts / latency / 修订轮）
+每个 case 从冻结 source contract 的 `content_atomizer` 入口运行，不读取 v3 checkpoint；已登记 case 不会
+被覆盖或重置 budget。到达 `WAITING_HUMAN` 后，先物化并查看 operational Human Review workspace：
 
 ```bash
-cp data/agent_runs.sqlite outputs/campaign/$CAMPAIGN/raw/agent_runs.sqlite.bak
+python main.py --review-materialize <exact-v4-shadow-thread-id>
+python main.py --review-show <exact-v4-shadow-thread-id>
 ```
 
-从 attempt ledger 汇总每个 shadow run 的：总尝试数（≤14/候选）、最大单请求时长（≤60000ms）、
-审美修订轮数（revision_history 中 AESTHETIC 层事件数，≤2）。把每 run 一行的
-`attempts,max_request_ms,aesthetic_revisions` 记入 `raw/budget.csv`。
+Human Review 只允许 `APPROVE` 或带实质理由的 `AESTHETIC_OVERRIDE`。这里不要先运行
+`main.py --review-submit`：它会自己追加终局决定，与 campaign resume 的原子决定边界冲突。写入 intent：
 
-## 4. 组装盲评包（身份封存）
-
-对每个主题：v3 侧 = 源 run 发布包的 `pages/*.png` + `contact-sheet.png`；v4 侧 = shadow bundle 的页面。
-用评估工具组装（在仓库根目录执行）：
-
-```bash
-python - <<'PY'
-from pathlib import Path
-from src.evaluation import VariantBundle, VariantPage, build_blind_report, compose_contact_sheets
-
-campaign = Path("outputs/campaign") / __import__("os").environ["CAMPAIGN"]
-index = []
-# 逐主题填入：v3_pages/v4_pages 为 VariantPage 元组（hard_qa_passed 用各自 Q3/Q4 结论）
-# report = build_blind_report(v3_bundle, v4_bundle, seed="<topic_id>")
-# compose_contact_sheets(report, campaign / "blind" / "<topic_id>" / "sheets")
-# 写 blind-payload.json（公开）与 identity.private.json（封存， scoring 前不得打开）
-PY
+```json
+{"action":"APPROVE"}
 ```
 
-规则：
-- `seed` 固定为主题 ID（可复现、可审计）。
-- `identity.private.json` 统一放 `raw/identity/`（评审者无权限目录）；`blind/` 下只放 payload 与 sheets。
-- payload 不得含版本号、主题、路径——工具已保证，组装后再抽查一次：
-  `grep -l "llm_scene" outputs/campaign/$CAMPAIGN/blind/ -r` 必须无输出。
-
-## 5. 盲评会话（人工）
-
-1. 评审者只获得 `blind/<topic>/sheets/*.png` 与 `blind-payload.json`。
-2. 每张 sheet 记录一个判定：`A` 更好 / `B` 更好 / `equal`，以及（可选）一句理由；
-   同时标注任何一侧是否存在"不可发布"缺陷页。
-3. 判定写入 `decisions/<topic>.json`：`{"sheet-01": "A", "sheet-02": "equal", ...}`；
-   不可发布缺陷记 `{"sheet-NN": {"side": "A|B", "issue": "..."}}`。
-4. **全部判定提交后才解锁** `raw/identity/`，据此计算每主题的 v4-better-or-equal 计数。
-
-通过线：全部 sheet 的 better-or-equal 比例 ≥ 0.80（equal 计入分子）；
-**零 critical 回归** = 不存在任何"v3 侧可发布、v4 侧被评为不可发布"的页面。
-
-## 6. Critic 校准（质量语料）
-
-对冻结语料（`tests/fixtures/llm_scene_v4/`）运行两次 v4 critic 判定（两次独立调用，体现重复稳定性），
-把每页 pass/fail 组装为 runs，然后：
+然后用 campaign 命令恢复精确 case：
 
 ```bash
-python - <<'PY'
-import json
-from pathlib import Path
-from src.evaluation import evaluate_calibration, load_quality_manifest
-manifest = load_quality_manifest(Path("tests/fixtures/llm_scene_v4/quality_manifest.json"))
-runs = [json.loads(p.read_text()) for p in sorted(Path("outputs/campaign").glob("*/raw/critic_runs/*.json"))]
-print(evaluate_calibration(manifest, runs))
-PY
+python tests/integration/render_v4_shadow_review.py \
+  --campaign \
+  --manifest "$G4_MANIFEST" \
+  --output "$G4_ROOT" \
+  --registry-path "$G4_REGISTRY" \
+  --resume-case case-01 \
+  --intent intent.json
 ```
 
-要求：`gate_passed=True`（正面封面全过、负面不全过、零 critical、决策稳定）。
+重复 `review-materialize/show → campaign --resume-case/--intent`，直到所有 case 都有完成的 shadow bundle。
+这一步的 operational Human Review 决定是工作流放行；它不是最终 A/B 盲评分数。
 
-## 7. 聚合发布门
+## 3. 一次性生成完整匿名 A/B workspace
+
+所有 case 完成后执行；本节不需要模型凭证，也不会构造 live gateway：
 
 ```bash
-python - <<'PY'
-from pathlib import Path
-from src.evaluation import evaluate_release_gate, load_quality_manifest
-# 汇总实际观测值：
-#   topics=盲评主题数, pages=全部 v4 页数, better_or_equal_ratio=第5步比例
-#   max_attempts_per_candidate / max_request_ms / max_aesthetic_revisions = budget.csv 最大值
-result = evaluate_release_gate(
-    load_quality_manifest(Path("tests/fixtures/llm_scene_v4/quality_manifest.json")),
-    runs,  # 第6步的 critic runs
-    better_or_equal_ratio=..., topics=..., pages=...,
-    max_attempts_per_candidate=..., max_request_ms=..., max_aesthetic_revisions=...,
+python tests/integration/render_v4_shadow_review.py \
+  --campaign \
+  --manifest "$G4_MANIFEST" \
+  --output "$G4_ROOT" \
+  --registry-path "$G4_REGISTRY" \
+  --prepare-blind
+```
+
+命令重开 CampaignRunner 完成态、Attempt Ledger、baseline manifest、shadow manifest、全部页面与 contact
+sheet，随后一次性写入 `$G4_ROOT/comparison/`：
+
+```text
+comparison/
+├── public/
+│   ├── campaign-index.json
+│   └── <case-id>/
+│       ├── blind-payload.json
+│       ├── A/{pages/,contact-sheet.png}
+│       └── B/{pages/,contact-sheet.png}
+├── decisions/
+└── private/
+    ├── workspace-manifest.json
+    └── identities/<case-id>.json
+```
+
+映射 seed 使用不可预测随机值，只存在 private tree。private record 同时绑定 campaign manifest hash、该
+case 的 blind payload hash、版本身份以及两侧实际 page/contact 字节 hash。public tree 不含版本、主题、
+路径、run ID、provider/model、seed 或 identity mapping。评审者只获得完整 `public/` tree；不要分 case
+提前解封，`campaign-index.json` 必须先列齐 manifest 中全部 case。
+
+## 4. 提交 carousel 级盲评决定
+
+每个 case 只提交一次 `A_BETTER | B_BETTER | EQUAL`。critical 页面只能引用匿名 side 和一基 ordinal，
+例如 `A:1`；不接受自由文本，且 ordinal 必须属于该 side 的完整 carousel。
+
+```json
+{
+  "case_id": "case-01",
+  "decision": "A_BETTER",
+  "critical_pages": ["B:2"]
+}
+```
+
+逐 case 锁定：
+
+```bash
+python tests/integration/render_v4_shadow_review.py \
+  --campaign \
+  --manifest "$G4_MANIFEST" \
+  --output "$G4_ROOT" \
+  --registry-path "$G4_REGISTRY" \
+  --blind-decision case-01-decision.json
+```
+
+决定文件用 exclusive create 写入并绑定当时的 blind payload hash。第二次决定、替换文件、多余/缺失
+决定、symlink/path escape、payload/page/contact 漂移都会 fail closed。只有决定文件集合与 manifest
+case ID **完全相等**且每个 hash 通过时，report 步骤才会读取 private mapping。解封后，匿名 critical
+引用按 private mapping 归属：v4 side 的有效 ordinal 计为 v4 regression；v3 side 的 issue 不误算成
+v4 regression；未知格式或越界仍使 Gate 失败。锁定的原始决定不会被改写或删除。
+
+## 5. Critic calibration
+
+对固定 quality corpus 独立执行至少两次 Critic 判定。每次 JSON object 必须精确覆盖 fixture 的全部
+`case_id:page_id` key，value 只能是 boolean；不能用裸 `page_id`。把多次 object 组成一个 JSON array，
+保存为 private `calibration-runs.json`。`evaluate_calibration` 会检查正面封面、已知负面、critical 人工
+回归和重复稳定性。缺少 calibration 不会生成看似通过的 G4 报告。
+
+## 6. 运行 Gate 并生成脱敏报告
+
+先从已审查提交导出的无本机状态临时 source snapshot 运行并记录 Task 9 离线验证；不要在含有
+`data/`、`checkpoints.sqlite` 或 campaign 产物的工作树里执行该测试命令。只有实际通过时才传
+`PASSED`：
+
+```bash
+git diff --check
+export G4_TEST_ROOT="$(mktemp -d)"
+git archive --format=tar HEAD | tar -x -C "$G4_TEST_ROOT"
+(
+  cd "$G4_TEST_ROOT"
+  RUN_LIVE_ASSET_PROVIDER_TESTS=0 RUN_LIVE_VISUAL_AI_TESTS=0 \
+    pytest -q tests/evaluation tests/integration/test_v4_campaign_cli.py \
+      tests/integration/test_v4_campaign_entry.py tests/integration/test_v4_workflow.py \
+      tests/review tests/publishing/test_shadow_artifacts.py
+  python -m compileall -q src tests/integration/render_v4_shadow_review.py
 )
-print(result.gate_passed, result.reasons)
-PY
 ```
 
-`gate_passed=False` 时**不得**进入第 8 步；失败原因与补救（修复代码 / 扩大语料重跑）记入 raw/。
+生成报告（即使 Gate 为 No-Go，报告仍会写出，命令以非零退出）：
 
-## 8. 脱敏聚合报告与人工批准
+```bash
+python tests/integration/render_v4_shadow_review.py \
+  --campaign \
+  --manifest "$G4_MANIFEST" \
+  --output "$G4_ROOT" \
+  --registry-path "$G4_REGISTRY" \
+  --report "docs/evaluations/llm_scene_v4/2026-09-06-shadow-evaluation.md" \
+  --report-date 2026-09-06 \
+  --calibration-runs "$G4_ROOT/calibration/calibration-runs.json" \
+  --verification-status PASSED
+```
 
-写 `docs/evaluations/llm_scene_v4/<YYYY-MM-DD>-shadow-evaluation.md`，内容只含：
+report 命令会再次从同一 durable ledger 收集 evidence，重新构建 baseline/shadow bundle 并核对锁定
+public v4 page/contact hash；`VariantBundle.attempts/latency/revision_rounds` 只是展示字段，绝不进入 Gate。
+Gate 的 attempts、latency、revision lineage 只从 Attempt Ledger projection 推导，阈值只来自固定 fixture。
 
-- 战役元数据（批次、日期、主题数、页数、评审者角色，不含主题明文清单——用 topic ID）
-- 预声明阈值 vs 观测值表（第 5/6/7 步数字）
-- 校准与发布门的 `gate_passed` 及 reasons
-- 每 gate（G0–G4）的证据链接（progress.md 相应行 / 测试命令）
-- 结论建议（是否建议 cutover）
+脱敏 Markdown 只写 campaign ID/date、安全 reviewer role、case IDs、真实数值与阈值、calibration/Gate
+状态、closed failure categories、命令证据状态和 approval status；不会转录原始 reason/rationale、主题、
+路径、run/attempt ID、provider payload 或 private mapping。默认 approval status 必须是
+`PENDING_OWNER_APPROVAL`。离线 fixture 或 report 生成成功不能把它改成已批准；项目所有者复核真实 G4
+证据并明确决定后，才可在后续独立动作中记录批准或拒绝。
 
-**删除** `outputs/campaign/` 与 `outputs/shadow/` 战役产物前先确认报告数字已固化；
-原始数据如需留存，移到仓库外的归档位置。报告经人工复审后才 `git add` 提交。
+## 7. 停止条件和产物边界
 
-## 9. G5 cutover（报告批准后的独立动作）
-
-1. 人工批准报告 → 修改默认选择器（`workflow_selection.select_workflow_context` 的
-   `requested_version or "llm_scene_v3"` 默认值 → `llm_scene_v4`）+ 同步五份 canonical 文档的默认声明。
-2. 回滚 = 同一处改回；已存在的 v4 checkpoint 永远用 v4 图恢复，无需迁移。
-
-## 附：常见故障
-
-| 症状 | 处置 |
-| --- | --- |
-| review-submit 报 "decision already exists" | 该 revision 已有终局决定；换新候选（`--shadow-v4-from` 重派生） |
-| resume 后 critic 立即 `VisualExecutionInterrupted` | 修订预算已在 checkpoint 持久——这是预期行为，非 bug；按第 2 步作废重跑 |
-| `--shadow-v4-from` 报源缺 assembler 副本 | 源 run 未完成；先跑完 v3 |
-| 盲评包 grep 出现 `llm_scene` | 组装错误，立即销毁该包重组装；不得手工删除字段了事 |
+- 任一阈值、calibration、完整决定集、字节绑定或 ledger integrity 失败：G4 No-Go，停止。
+- 本任务不运行真实 campaign、不提交 campaign/raw/private/blind 产物，也不做 G5 cutover、merge 或发布。
+- 保留原始异常、append-only case events、Attempt Ledger 和决定锁；不要通过删除数据库、重建 checkpoint、
+  覆盖 canonical 文件或降低阈值来“修复”失败。
+- 只有经项目所有者复核批准的脱敏报告才可单独提交；执行前仍需确认工作树没有混入战役私有产物。

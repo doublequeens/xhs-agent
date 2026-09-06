@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -23,7 +24,11 @@ from .v4_campaign import (
     CampaignManifestV4,
     _TRUSTED_QUALITY_MANIFEST_PATH,
     _TRUSTED_QUALITY_MANIFEST_SHA256,
+    campaign_page_key,
 )
+
+
+_ANONYMOUS_PAGE_RE = re.compile(r"^([AB]):([1-9][0-9]*)$")
 
 
 class CampaignThresholdsV4(BaseModel):
@@ -155,6 +160,7 @@ def derive_campaign_metrics(
     maximum_revisions = 0
     seen_case_candidates: set[tuple[str, str]] = set()
     seen_attempt_ids: set[str] = set()
+    manifest_cases = {case.case_id: case for case in manifest.cases}
 
     for case in evidence.cases:
         case_identity = (case.run_id, case.candidate_id)
@@ -220,8 +226,6 @@ def derive_campaign_metrics(
         integrity_failures.extend(revision_failures)
 
         critical_regressions.extend(case.critical_regression_page_keys)
-        if case.decision is not None:
-            critical_regressions.extend(case.decision.critical_page_issues)
         if case.decision is None:
             integrity_failures.append(
                 f"case {case.case_id} is missing its terminal blind decision"
@@ -232,6 +236,30 @@ def derive_campaign_metrics(
                 f"case {case.case_id} is missing its private A/B identity evidence"
             )
             continue
+        for issue in case.decision.critical_page_issues:
+            match = _ANONYMOUS_PAGE_RE.fullmatch(issue)
+            if match is None:
+                # Legacy/unrecognized issue text cannot be attributed safely;
+                # retain the fail-closed behavior instead of discarding it.
+                critical_regressions.append(issue)
+                continue
+            side, raw_ordinal = match.groups()
+            ordinal = int(raw_ordinal)
+            version = getattr(case.blind_variant_identity, side)
+            pages = (
+                case.v4_pages
+                if version == "llm_scene_v4"
+                else manifest_cases[case.case_id].baseline_pages
+            )
+            if ordinal > len(pages):
+                integrity_failures.append(
+                    f"case {case.case_id} anonymous critical page {issue} is outside its bound carousel"
+                )
+                continue
+            if version == "llm_scene_v4":
+                critical_regressions.append(
+                    campaign_page_key(case.case_id, pages[ordinal - 1].page_id)
+                )
         if case.decision.decision == "EQUAL":
             better_or_equal_count += 1
             continue

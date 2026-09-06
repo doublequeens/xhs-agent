@@ -135,18 +135,142 @@ def test_production_sets_the_g4_sixty_second_gateway_policy(monkeypatch, valid_m
     runner.registry.close()
 
 
-@pytest.mark.parametrize(
-    "forbidden_root",
-    ["outputs/publish/nested", "data/chroma/nested", "data/xhs_memory.db/nested"],
-)
-def test_production_rejects_forbidden_output_before_creating_state(monkeypatch, valid_manifest, tmp_path, forbidden_root):
+def test_existing_reopens_campaign_state_without_credentials_or_live_gateway(monkeypatch, valid_manifest, tmp_path):
     from src.evaluation.v4_campaign_runner import CampaignRunner
 
+    state_root = tmp_path / "campaign"
+    registry_path = tmp_path / "runs.sqlite"
+    writer = CampaignRunner(
+        valid_manifest,
+        registry=RunRegistry(registry_path),
+        graph_driver=FakeCampaignGraphDriver(waiting=True),
+        output_root=state_root,
+    )
+    writer.start_pending_cases()
+    writer.registry.close()
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "src.visual_ai.factory.get_v4_visual_llm_gateway",
+        lambda **_kwargs: pytest.fail("report-only state must not construct a live gateway"),
+    )
+
+    reopened = CampaignRunner.existing(
+        valid_manifest,
+        output_root=state_root,
+        registry_path=registry_path,
+    )
+
+    assert reopened.progress().waiting_human == 10
+    assert reopened.graph_driver is None
+    assert reopened.attempt_ledger is not None
+    reopened.close()
+
+
+def test_existing_refuses_to_fabricate_missing_campaign_state(valid_manifest, tmp_path):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    with pytest.raises(ValueError, match="existing campaign state"):
+        CampaignRunner.existing(
+            valid_manifest,
+            output_root=tmp_path / "missing-campaign",
+            registry_path=tmp_path / "missing.sqlite",
+        )
+
+
+@pytest.mark.parametrize(
+    ("registry_relative", "checkpoint_relative"),
+    [
+        (Path("data/xhs_memory.db"), Path("isolated/checkpoints.sqlite")),
+        (Path("data/chroma/campaign.sqlite"), Path("isolated/checkpoints.sqlite")),
+        (Path("data/agent_runs.sqlite"), Path("outputs/publish/campaign-checkpoint.sqlite")),
+    ],
+)
+def test_production_rejects_forbidden_registry_or_checkpoint_before_live_construction(
+    monkeypatch, valid_manifest, tmp_path, registry_relative, checkpoint_relative
+):
+    import src.evaluation.v4_campaign_runner as runner_module
+
+    CampaignRunner = runner_module.CampaignRunner
+    protected_root = tmp_path / "protected-repository"
+    registry_path = (protected_root / registry_relative).absolute()
+    checkpoint_path = (protected_root / checkpoint_relative).absolute()
+
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        CampaignRunner,
+        "_repository_root",
+        staticmethod(lambda: protected_root),
+    )
+    # Every mutating production constructor must remain unreachable: this test
+    # exercises only path validation against an entirely temporary tree.
+    monkeypatch.setattr(
+        runner_module,
+        "AttemptLedger",
+        lambda *_args, **_kwargs: pytest.fail("forbidden state path reached AttemptLedger"),
+    )
+    monkeypatch.setattr(
+        runner_module,
+        "RunRegistry",
+        lambda *_args, **_kwargs: pytest.fail("forbidden state path reached RunRegistry"),
+    )
+    monkeypatch.setattr(
+        "src.visual_ai.factory.get_v4_visual_llm_gateway",
+        lambda **_kwargs: pytest.fail("forbidden state path must fail before gateway construction"),
+    )
+    monkeypatch.setattr(
+        "src.graph_v4.create_graph_v4",
+        lambda **_kwargs: pytest.fail("forbidden state path must fail before graph construction"),
+    )
+    with pytest.raises(ValueError, match="forbidden production store"):
+        CampaignRunner.production(
+            valid_manifest,
+            output_root=tmp_path / "campaign",
+            registry_path=registry_path,
+            checkpoint_path=checkpoint_path,
+        )
+
+
+@pytest.mark.parametrize(
+    "forbidden_relative",
+    ["outputs/publish/nested", "data/chroma/nested", "data/xhs_memory.db/nested"],
+)
+def test_production_rejects_forbidden_output_before_creating_state(
+    monkeypatch, valid_manifest, tmp_path, forbidden_relative
+):
+    import src.evaluation.v4_campaign_runner as runner_module
+
+    CampaignRunner = runner_module.CampaignRunner
+    protected_root = tmp_path / "protected-repository"
+    forbidden_root = (protected_root / forbidden_relative).absolute()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        CampaignRunner,
+        "_repository_root",
+        staticmethod(lambda: protected_root),
+    )
+    monkeypatch.setattr(
+        runner_module,
+        "AttemptLedger",
+        lambda *_args, **_kwargs: pytest.fail("forbidden output path reached AttemptLedger"),
+    )
+    monkeypatch.setattr(
+        runner_module,
+        "RunRegistry",
+        lambda *_args, **_kwargs: pytest.fail("forbidden output path reached RunRegistry"),
+    )
+    monkeypatch.setattr(
+        "src.visual_ai.factory.get_v4_visual_llm_gateway",
+        lambda **_kwargs: pytest.fail("forbidden output path reached gateway construction"),
+    )
+    monkeypatch.setattr(
+        "src.graph_v4.create_graph_v4",
+        lambda **_kwargs: pytest.fail("forbidden output path reached graph construction"),
+    )
     registry_path = tmp_path / "runs.sqlite"
     with pytest.raises(ValueError, match="forbidden"):
         CampaignRunner.production(
-            valid_manifest, output_root=Path(forbidden_root), registry_path=registry_path,
+            valid_manifest, output_root=forbidden_root, registry_path=registry_path,
             checkpoint_path=tmp_path / "checkpoints.sqlite",
         )
     assert not registry_path.exists()
@@ -306,7 +430,9 @@ def test_runner_real_sqlite_driver_waits_then_terminates_as_shadow(monkeypatch, 
     connection = sqlite3.connect(tmp_path / "checkpoints.sqlite", check_same_thread=False)
     saver = SqliteSaver(connection, serde=checkpoint_serializer())
     saver.setup()
-    graph = create_graph_v4(checkpointer=saver)
+    # This graph crosses visual nodes below; an injected inert gateway prevents
+    # the lazy default factory from constructing a real data/agent_runs ledger.
+    graph = create_graph_v4(checkpointer=saver, gateway=object())
     monkeypatch.setattr(
         "src.graph_v4.build_campaign_initial_state",
         lambda case, *, thread_id: {

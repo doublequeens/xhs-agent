@@ -329,6 +329,80 @@ def test_release_gate_rejects_critical_issue_recorded_by_blind_decision(valid_ca
     assert result.metrics.critical_regressions == ("unpublishable cover",)
 
 
+def test_gate_attributes_anonymous_critical_issue_to_v4_after_unseal(valid_campaign):
+    manifest, evidence, quality, ledger = valid_campaign()
+    case = evidence.cases[0]
+    assert case.decision is not None and case.blind_variant_identity is not None
+    v4_label = "A" if case.blind_variant_identity.A == "llm_scene_v4" else "B"
+    decision = BlindDecisionV4.create(
+        {
+            "case_id": case.case_id,
+            "decision": case.decision.decision,
+            "blind_payload_sha256": case.decision.blind_payload_sha256,
+            "critical_page_issues": [f"{v4_label}:1"],
+        }
+    )
+
+    result = evaluate_release_gate(
+        quality,
+        manifest,
+        _replace_case(evidence, 0, decision=decision.model_dump(mode="json")),
+        attempt_ledger=ledger,
+    )
+
+    assert result.gate_passed is False
+    assert result.metrics.critical_regressions == (f"{case.case_id}:{case.v4_pages[0].page_id}",)
+
+
+def test_gate_does_not_count_anonymous_v3_issue_as_v4_regression(valid_campaign):
+    manifest, evidence, quality, ledger = valid_campaign()
+    case = evidence.cases[0]
+    assert case.decision is not None and case.blind_variant_identity is not None
+    v3_label = "A" if case.blind_variant_identity.A == "llm_scene_v3" else "B"
+    decision = BlindDecisionV4.create(
+        {
+            "case_id": case.case_id,
+            "decision": case.decision.decision,
+            "blind_payload_sha256": case.decision.blind_payload_sha256,
+            "critical_page_issues": [f"{v3_label}:1"],
+        }
+    )
+
+    result = evaluate_release_gate(
+        quality,
+        manifest,
+        _replace_case(evidence, 0, decision=decision.model_dump(mode="json")),
+        attempt_ledger=ledger,
+    )
+
+    assert result.gate_passed is True
+    assert result.metrics.critical_regressions == ()
+
+
+def test_gate_fails_closed_on_out_of_range_anonymous_critical_issue(valid_campaign):
+    manifest, evidence, quality, ledger = valid_campaign()
+    case = evidence.cases[0]
+    assert case.decision is not None
+    decision = BlindDecisionV4.create(
+        {
+            "case_id": case.case_id,
+            "decision": case.decision.decision,
+            "blind_payload_sha256": case.decision.blind_payload_sha256,
+            "critical_page_issues": ["A:999"],
+        }
+    )
+
+    result = evaluate_release_gate(
+        quality,
+        manifest,
+        _replace_case(evidence, 0, decision=decision.model_dump(mode="json")),
+        attempt_ledger=ledger,
+    )
+
+    assert result.gate_passed is False
+    assert any("anonymous critical page" in failure for failure in result.metrics.integrity_failures)
+
+
 def test_coherently_rehashed_private_mapping_changes_derived_v4_outcome(valid_campaign):
     manifest, evidence, _quality, ledger = valid_campaign(v4_wins=8)
     before = derive_campaign_metrics(manifest, evidence, attempt_ledger=ledger)
