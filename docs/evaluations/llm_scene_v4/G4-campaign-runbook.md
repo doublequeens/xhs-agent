@@ -108,7 +108,8 @@ python tests/integration/render_v4_shadow_review.py \
 ```
 
 命令重开 CampaignRunner 完成态、Attempt Ledger、baseline manifest、shadow manifest、全部页面与 contact
-sheet，随后一次性写入 `$G4_ROOT/comparison/`：
+sheet，随后在同级 staging 中重开并验证全部 public payload/page/contact 字节和 private identity binding，
+通过后才原子提升到 `$G4_ROOT/comparison/`。目标父目录必须是真实目录，任一路径组件为 symlink 都会拒绝：
 
 ```text
 comparison/
@@ -168,23 +169,51 @@ v4 regression；未知格式或越界仍使 Gate 失败。锁定的原始决定�
 
 ## 6. 运行 Gate 并生成脱敏报告
 
-先从已审查提交导出的无本机状态临时 source snapshot 运行并记录 Task 9 离线验证；不要在含有
-`data/`、`checkpoints.sqlite` 或 campaign 产物的工作树里执行该测试命令。只有实际通过时才传
-`PASSED`：
+先把已审查并 staged 的 source tree 写成 Git tree object，再导出到 `/private/tmp` 下无本机状态的临时
+snapshot。不要在含有 `data/`、`checkpoints.sqlite` 或 campaign 产物的工作树里执行任何 Python、help、
+compile 或测试命令；archive 不复制 `.env` 或 ignored runtime data。macOS 的 `/tmp` 和 `/var` 是 symlink，
+这里必须使用 canonical `/private/tmp` 路径：
 
 ```bash
 git diff --check
-export G4_TEST_ROOT="$(mktemp -d)"
-git archive --format=tar HEAD | tar -x -C "$G4_TEST_ROOT"
+export G4_SOURCE_TREE="$(git write-tree)"
+export G4_TEST_ROOT="$(mktemp -d /private/tmp/xhs-g4-verify.XXXXXX)"
+git archive "$G4_SOURCE_TREE" | tar -x -C "$G4_TEST_ROOT"
 (
   cd "$G4_TEST_ROOT"
   RUN_LIVE_ASSET_PROVIDER_TESTS=0 RUN_LIVE_VISUAL_AI_TESTS=0 \
-    pytest -q tests/evaluation tests/integration/test_v4_campaign_cli.py \
+    python -m pytest -q tests/evaluation tests/integration/test_v4_campaign_cli.py \
       tests/integration/test_v4_campaign_entry.py tests/integration/test_v4_workflow.py \
       tests/review tests/publishing/test_shadow_artifacts.py
   python -m compileall -q src tests/integration/render_v4_shadow_review.py
+  python main.py --help
+  python tests/integration/render_v4_shadow_review.py --help
 )
 ```
+
+把精确的 `G4_SOURCE_TREE`、控制台实际结果和计数写入 private `verification-evidence.json`。字段是 closed
+schema：固定 `origin=OPERATOR_RECORDED`，command ID 只能是 `g4-offline-tests`、`compileall`、
+`main-help`、`campaign-help`、`diff-check`，outcome 只能是 `PASSED | FAILED | NOT_RUN`，三个 count
+必须与 outcome 一致。以下数字只是结构示例，必须替换成该 tree 的实际结果；不能把上一棵 tree 的结果
+或 pre-fix controller baseline 记到新 tree：
+
+```json
+{
+  "source_tree_id": "<exact-git-write-tree-output>",
+  "origin": "OPERATOR_RECORDED",
+  "commands": [
+    {"command_id":"g4-offline-tests","outcome":"PASSED","passed_count":123,"failed_count":0,"skipped_count":0},
+    {"command_id":"compileall","outcome":"PASSED","passed_count":1,"failed_count":0,"skipped_count":0},
+    {"command_id":"main-help","outcome":"PASSED","passed_count":1,"failed_count":0,"skipped_count":0},
+    {"command_id":"campaign-help","outcome":"PASSED","passed_count":1,"failed_count":0,"skipped_count":0},
+    {"command_id":"diff-check","outcome":"PASSED","passed_count":1,"failed_count":0,"skipped_count":0}
+  ]
+}
+```
+
+该文件是 operator 根据保留的控制台记录填写的 closed record，不是签名或独立 attestation；仅凭文件本身
+不能证明命令实际执行。任一 required command 缺失/`NOT_RUN` 会显示 `INCOMPLETE`，任一失败显示
+`FAILED`，不传文件显示 `NOT_RECORDED`；三者都不能让 combined result 显示 PASS。
 
 生成报告（即使 Gate 为 No-Go，报告仍会写出，命令以非零退出）：
 
@@ -197,7 +226,7 @@ python tests/integration/render_v4_shadow_review.py \
   --report "docs/evaluations/llm_scene_v4/2026-09-06-shadow-evaluation.md" \
   --report-date 2026-09-06 \
   --calibration-runs "$G4_ROOT/calibration/calibration-runs.json" \
-  --verification-status PASSED
+  --verification-evidence "$G4_ROOT/verification/verification-evidence.json"
 ```
 
 report 命令会再次从同一 durable ledger 收集 evidence，重新构建 baseline/shadow bundle 并核对锁定
@@ -205,10 +234,13 @@ public v4 page/contact hash；`VariantBundle.attempts/latency/revision_rounds` �
 Gate 的 attempts、latency、revision lineage 只从 Attempt Ledger projection 推导，阈值只来自固定 fixture。
 
 脱敏 Markdown 只写 campaign ID/date、安全 reviewer role、case IDs、真实数值与阈值、calibration/Gate
-状态、closed failure categories、命令证据状态和 approval status；不会转录原始 reason/rationale、主题、
+状态、closed failure categories、tested source tree、closed command outcome/count 和 approval status；不会转录原始 reason/rationale、主题、
 路径、run/attempt ID、provider payload 或 private mapping。默认 approval status 必须是
 `PENDING_OWNER_APPROVAL`。离线 fixture 或 report 生成成功不能把它改成已批准；项目所有者复核真实 G4
 证据并明确决定后，才可在后续独立动作中记录批准或拒绝。
+
+`--report` 目标同样经过 campaign protected-root 和 no-symlink 检查；`outputs/publish/`、`data/chroma/`
+及其子路径不能作为报告目标，现有文件不会被覆盖。
 
 ## 7. 停止条件和产物边界
 

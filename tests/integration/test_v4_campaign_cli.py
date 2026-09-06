@@ -173,6 +173,77 @@ def test_report_requires_calibration_before_opening_campaign_state(monkeypatch, 
         )
 
 
+@pytest.mark.parametrize(
+    "forbidden_relative",
+    ("outputs/publish/report.md", "data/chroma/report.md"),
+)
+def test_report_rejects_protected_destination_before_opening_campaign_state(
+    monkeypatch, tmp_path, forbidden_relative
+):
+    script = _load_script()
+    protected_repository = (tmp_path / "protected-repository").absolute()
+    protected_repository.mkdir()
+    destination = protected_repository / forbidden_relative
+    monkeypatch.setattr(
+        script.CampaignRunner,
+        "_repository_root",
+        staticmethod(lambda: protected_repository),
+    )
+    monkeypatch.setattr(
+        script,
+        "load_campaign_manifest",
+        lambda *_args, **_kwargs: pytest.fail("campaign state opened"),
+    )
+    monkeypatch.setattr(
+        script.CampaignRunner,
+        "existing",
+        lambda *_args, **_kwargs: pytest.fail("campaign runner opened"),
+    )
+
+    with pytest.raises(ValueError, match="forbidden"):
+        script.main(
+            [
+                "--campaign",
+                "--manifest",
+                str((tmp_path / "campaign.json").absolute()),
+                "--output",
+                str((tmp_path / "campaign-state").absolute()),
+                "--report",
+                str(destination),
+                "--calibration-runs",
+                str((tmp_path / "calibration.json").absolute()),
+            ]
+        )
+
+    assert not destination.exists()
+
+
+def test_report_cli_rejects_a_caller_selected_verification_status(monkeypatch, tmp_path):
+    script = _load_script()
+    monkeypatch.setattr(
+        script,
+        "load_campaign_manifest",
+        lambda *_args, **_kwargs: pytest.fail("campaign state opened"),
+    )
+
+    with pytest.raises(SystemExit):
+        script.main(
+            [
+                "--campaign",
+                "--manifest",
+                str((tmp_path / "campaign.json").absolute()),
+                "--output",
+                str((tmp_path / "campaign-state").absolute()),
+                "--report",
+                str((tmp_path / "report.md").absolute()),
+                "--calibration-runs",
+                str((tmp_path / "calibration.json").absolute()),
+                "--verification-status",
+                "PASSED",
+            ]
+        )
+
+
 def test_campaign_cli_executes_blind_prepare_decisions_and_sanitized_report(monkeypatch, tmp_path):
     from PIL import Image
 
@@ -360,6 +431,32 @@ def test_campaign_cli_executes_blind_prepare_decisions_and_sanitized_report(monk
     }
     calibration_path = tmp_path / "calibration.json"
     calibration_path.write_text(json.dumps([honest, honest]), encoding="utf-8")
+    verification_path = tmp_path / "verification.json"
+    verification_path.write_text(
+        json.dumps(
+            {
+                "source_tree_id": "a" * 40,
+                "origin": "OPERATOR_RECORDED",
+                "commands": [
+                    {
+                        "command_id": command_id,
+                        "outcome": "PASSED",
+                        "passed_count": 31 if command_id == "g4-offline-tests" else 1,
+                        "failed_count": 0,
+                        "skipped_count": 0,
+                    }
+                    for command_id in (
+                        "g4-offline-tests",
+                        "compileall",
+                        "main-help",
+                        "campaign-help",
+                        "diff-check",
+                    )
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     report_path = tmp_path / "report.md"
 
     assert script.main(
@@ -371,14 +468,16 @@ def test_campaign_cli_executes_blind_prepare_decisions_and_sanitized_report(monk
             str(calibration_path),
             "--report-date",
             "2026-09-06",
-            "--verification-status",
-            "PASSED",
+            "--verification-evidence",
+            str(verification_path),
         ]
     ) == 0
     report = report_path.read_text("utf-8")
     assert "Combined G4 result | PASS" in report
     assert "PENDING_OWNER_APPROVAL" in report
     assert "CAMPAIGN_STATE" in report
+    assert "Verification result: `PASSED`" in report
+    assert "Tested source tree: `" + "a" * 40 + "`" in report
     assert "private topic" not in report
     assert "private-run" not in report
     assert "llm_scene" not in report

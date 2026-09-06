@@ -72,6 +72,14 @@ def test_calibration_counts_same_page_id_in_different_cases_separately():
     assert len(run) == sum(len(case["pages"]) for case in manifest["cases"])
 
 
+def test_calibration_rejects_a_single_critic_run():
+    manifest = quality_manifest()
+    run = honest_critic(manifest)[0]
+
+    with pytest.raises(ValueError, match="at least two independent critic runs"):
+        evaluate_calibration(manifest, [run])
+
+
 def test_unqualified_critic_run_is_rejected():
     manifest = quality_manifest()
     run = {page["page_id"]: True for case in manifest["cases"] for page in case["pages"]}

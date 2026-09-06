@@ -32,6 +32,7 @@ from src.evaluation.v4_campaign_gate import (  # noqa: E402
 )
 from src.evaluation.v4_campaign_report import (  # noqa: E402
     CampaignReportResultV4,
+    VerificationEvidenceV4,
     bind_blind_review_evidence,
     load_blind_workspace,
     write_blind_workspace,
@@ -194,8 +195,16 @@ def _write_campaign_report(
     calibration_runs_path: Path,
     report_path: Path,
     report_date: str,
-    verification_status: str,
+    verification_evidence_path: Path | None,
 ) -> bool:
+    verification_evidence = None
+    if verification_evidence_path is not None:
+        raw_verification = _read_json_file(
+            verification_evidence_path, label="--verification-evidence"
+        )
+        if not isinstance(raw_verification, dict):
+            raise ValueError("--verification-evidence must contain one JSON object")
+        verification_evidence = VerificationEvidenceV4.from_mapping(raw_verification)
     runs = _read_json_file(calibration_runs_path, label="--calibration-runs")
     if not isinstance(runs, list) or not runs or any(not isinstance(run, dict) for run in runs):
         raise ValueError("--calibration-runs must contain a non-empty JSON array of objects")
@@ -225,12 +234,17 @@ def _write_campaign_report(
             thresholds=CampaignThresholdsV4.model_validate(quality["campaign"]),
             release_gate=gate,
             calibration=calibration,
-            verification_status=verification_status,
+            verification_evidence=verification_evidence,
             approval_status="PENDING_OWNER_APPROVAL",
             evidence_scope="CAMPAIGN_STATE",
         )
         write_sanitized_report(report, report_path)
-        return gate.gate_passed and calibration.gate_passed
+        return (
+            gate.gate_passed
+            and calibration.gate_passed
+            and verification_evidence is not None
+            and verification_evidence.status == "PASSED"
+        )
     finally:
         runner.close()
 
@@ -350,10 +364,9 @@ def main(argv: list[str] | None = None) -> int:
         help="ISO date recorded in the deterministic report",
     )
     parser.add_argument(
-        "--verification-status",
-        choices=("PASSED", "FAILED", "NOT_RECORDED"),
-        default="NOT_RECORDED",
-        help="closed status for the documented Task 9 offline verification command",
+        "--verification-evidence",
+        type=Path,
+        help="operator-recorded tested-tree identity and closed verification outcomes",
     )
     args = parser.parse_args(argv)
 
@@ -375,7 +388,16 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--report requires --calibration-runs")
         if args.report is None and args.calibration_runs is not None:
             parser.error("--calibration-runs requires --report")
+        if args.report is None and args.verification_evidence is not None:
+            parser.error("--verification-evidence requires --report")
         output_root = CampaignRunner._validated_output_root(args.output)
+        report_path = (
+            CampaignRunner._validated_campaign_state_path(
+                args.report, label="campaign report destination"
+            )
+            if args.report is not None
+            else None
+        )
         campaign = load_campaign_manifest(args.manifest, quality_manifest_path=MANIFEST_PATH)
         if args.prepare_blind:
             _prepare_blind_workspace(
@@ -391,9 +413,9 @@ def main(argv: list[str] | None = None) -> int:
                 output_root,
                 registry_path=args.registry_path,
                 calibration_runs_path=args.calibration_runs,
-                report_path=args.report,
+                report_path=report_path,
                 report_date=args.report_date,
-                verification_status=args.verification_status,
+                verification_evidence_path=args.verification_evidence,
             )
             return 0 if passed else 1
         if not os.environ.get("GEMINI_API_KEY"):

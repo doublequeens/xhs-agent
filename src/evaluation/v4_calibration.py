@@ -150,8 +150,8 @@ def evaluate_calibration(
     *,
     human_regressions: Sequence[str] = (),
 ) -> CalibrationResult:
-    if not critic_runs:
-        raise ValueError("calibration requires at least one critic run")
+    if len(critic_runs) < 2:
+        raise ValueError("calibration requires at least two independent critic runs")
     page_labels = _page_labels(manifest)
     positives = tuple(key for key, label in page_labels.items() if label == "positive")
     negatives = tuple(key for key, label in page_labels.items() if label == "negative")

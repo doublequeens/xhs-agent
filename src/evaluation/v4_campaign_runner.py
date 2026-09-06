@@ -42,6 +42,40 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def validate_campaign_artifact_path(path: Path, *, label: str) -> Path:
+    """Resolve a campaign path without permitting protected roots or symlinks."""
+
+    unresolved = Path(os.path.abspath(os.fspath(path)))
+    try:
+        for component in (*reversed(unresolved.parents), unresolved):
+            try:
+                info = component.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError(f"{label} cannot traverse a symlink")
+            if component != unresolved and not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"{label} has a non-directory parent")
+        resolved = unresolved.resolve(strict=False)
+        repository_root = CampaignRunner._repository_root().resolve(strict=False)
+        forbidden_roots = tuple(
+            (repository_root / relative).resolve(strict=False)
+            for relative in (
+                "outputs/publish",
+                "data/chroma",
+                "data/xhs_memory.db",
+            )
+        )
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"{label} is unresolvable") from error
+    if any(
+        resolved == forbidden or resolved.is_relative_to(forbidden)
+        for forbidden in forbidden_roots
+    ):
+        raise ValueError(f"{label} is a forbidden production store or descendant")
+    return resolved
+
+
 @dataclass(frozen=True, slots=True)
 class CampaignProgressV4:
     campaign_id: str
@@ -302,22 +336,7 @@ class CampaignRunner:
 
     @staticmethod
     def _validated_campaign_state_path(path: Path, *, label: str) -> Path:
-        try:
-            root = Path(path).resolve(strict=False)
-            repository_root = CampaignRunner._repository_root()
-            forbidden_roots = tuple(
-                (repository_root / relative).resolve(strict=False)
-                for relative in (
-                    "outputs/publish",
-                    "data/chroma",
-                    "data/xhs_memory.db",
-                )
-            )
-        except (OSError, RuntimeError) as error:
-            raise ValueError(f"{label} is unresolvable") from error
-        if any(root == forbidden or root.is_relative_to(forbidden) for forbidden in forbidden_roots):
-            raise ValueError(f"{label} is a forbidden production store or descendant")
-        return root
+        return validate_campaign_artifact_path(path, label=label)
 
     @staticmethod
     def _repository_root() -> Path:

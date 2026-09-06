@@ -36,6 +36,8 @@ from .v4_baseline import freeze_baseline_case, write_campaign_manifest
 from .v4_campaign_report import (
     BlindCampaignWorkspaceV4,
     CampaignReportResultV4,
+    VerificationCommandEvidenceV4,
+    VerificationEvidenceV4,
     bind_blind_review_evidence,
     load_blind_decisions,
     load_blind_workspace,
@@ -60,6 +62,8 @@ __all__ = [
     "CampaignReportResultV4",
     "CampaignRunner",
     "CampaignThresholdsV4",
+    "VerificationCommandEvidenceV4",
+    "VerificationEvidenceV4",
     "ReleaseGateResult",
     "VariantBundle",
     "VariantPage",

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import src.evaluation.v4_campaign_report as campaign_report
 from src.evaluation.v4_calibration import CalibrationResult
 from src.evaluation.v4_campaign import (
     BlindDecisionV4,
@@ -22,12 +23,15 @@ from src.evaluation.v4_campaign_gate import (
 )
 from src.evaluation.v4_campaign_report import (
     CampaignReportResultV4,
+    VerificationCommandEvidenceV4,
+    VerificationEvidenceV4,
     bind_blind_review_evidence,
     load_blind_decisions,
     load_blind_workspace,
     write_blind_workspace,
     write_sanitized_report,
 )
+from src.evaluation.v4_campaign_runner import CampaignRunner
 from src.evaluation.v4_comparison import VariantBundle, VariantPage
 
 
@@ -319,6 +323,234 @@ def test_workspace_rejects_baseline_contact_not_bound_by_frozen_manifest(campaig
         )
 
 
+def test_workspace_rejects_a_symlinked_parent_before_writes(campaign_inputs, tmp_path):
+    manifest, bundles = campaign_inputs
+    real_parent = (tmp_path / "real-workspace-parent").absolute()
+    real_parent.mkdir()
+    linked_parent = (tmp_path / "linked-workspace-parent").absolute()
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symlink"):
+        write_blind_workspace(manifest, bundles, linked_parent / "comparison")
+
+    assert not (real_parent / "comparison").exists()
+
+
+@pytest.mark.parametrize(
+    "corrupted_relative",
+    ("blind-payload.json", "A/pages/01.png", "B/contact-sheet.png"),
+)
+def test_workspace_validates_all_public_bytes_before_promotion(
+    campaign_inputs, monkeypatch, tmp_path, corrupted_relative
+):
+    manifest, bundles = campaign_inputs
+    destination = tmp_path / "comparison-corrupt-public"
+    real_compose = campaign_report.compose_blind_package
+
+    def compose_corrupted(*args, **kwargs):
+        package = real_compose(*args, **kwargs)
+        (package.payload_path.parent / corrupted_relative).write_bytes(b"corrupted")
+        return package
+
+    monkeypatch.setattr(campaign_report, "compose_blind_package", compose_corrupted)
+
+    with pytest.raises(ValueError, match="public blind package"):
+        write_blind_workspace(manifest, bundles, destination)
+
+    assert not destination.exists()
+
+
+def test_workspace_validates_private_identity_before_promotion(
+    campaign_inputs, monkeypatch, tmp_path
+):
+    manifest, bundles = campaign_inputs
+    destination = tmp_path / "comparison-corrupt-private"
+    real_exclusive_json = campaign_report._exclusive_json
+
+    def write_corrupted_identity(path, payload, *, private):
+        real_exclusive_json(path, payload, private=private)
+        if path.parent.name == "identities":
+            path.write_bytes(b"{}")
+
+    monkeypatch.setattr(campaign_report, "_exclusive_json", write_corrupted_identity)
+
+    with pytest.raises(ValueError, match="private identity"):
+        write_blind_workspace(manifest, bundles, destination)
+
+    assert not destination.exists()
+
+
+def _verification_evidence(
+    *, failed_command_id: str | None = None, omit_command_id: str | None = None
+) -> VerificationEvidenceV4:
+    command_ids = (
+        "g4-offline-tests",
+        "compileall",
+        "main-help",
+        "campaign-help",
+        "diff-check",
+    )
+    commands = []
+    for command_id in command_ids:
+        if command_id == omit_command_id:
+            continue
+        failed = command_id == failed_command_id
+        commands.append(
+            VerificationCommandEvidenceV4(
+                command_id=command_id,
+                outcome="FAILED" if failed else "PASSED",
+                passed_count=0 if failed else (31 if command_id == "g4-offline-tests" else 1),
+                failed_count=1 if failed else 0,
+                skipped_count=0,
+            )
+        )
+    return VerificationEvidenceV4(
+        source_tree_id="a" * 40,
+        origin="OPERATOR_RECORDED",
+        commands=tuple(commands),
+    )
+
+
+_DEFAULT_VERIFICATION = object()
+
+
+def _passing_report_result(
+    *, verification_evidence=_DEFAULT_VERIFICATION
+) -> CampaignReportResultV4:
+    thresholds = CampaignThresholdsV4(
+        min_topics=10,
+        min_pages=75,
+        min_better_or_equal_ratio=0.8,
+        max_attempts_per_candidate=14,
+        max_aesthetic_revisions=2,
+        max_request_ms=60000,
+        note="fixture only",
+    )
+    metrics = CampaignMetricsV4(
+        topic_count=10,
+        v4_page_count=80,
+        better_or_equal_count=8,
+        better_or_equal_ratio=0.8,
+        critical_regressions=(),
+        critical_regression_count=0,
+        max_attempts_per_candidate=14,
+        max_request_ms=60000,
+        max_aesthetic_revisions=2,
+        integrity_failures=(),
+    )
+    return CampaignReportResultV4(
+        campaign_id="g4-report-test",
+        report_date="2026-09-06",
+        reviewer_role="independent-blind-reviewer",
+        case_ids=tuple(f"case-{ordinal:02d}" for ordinal in range(1, 11)),
+        thresholds=thresholds,
+        release_gate=ReleaseGateResult(True, metrics, ()),
+        calibration=CalibrationResult(True, (), (), (), (), ()),
+        verification_evidence=(
+            _verification_evidence()
+            if verification_evidence is _DEFAULT_VERIFICATION
+            else verification_evidence
+        ),
+        approval_status="PENDING_OWNER_APPROVAL",
+        evidence_scope="OFFLINE_FIXTURE",
+    )
+
+
+@pytest.mark.parametrize(
+    "forbidden_relative",
+    ("outputs/publish/report.md", "data/chroma/report.md"),
+)
+def test_report_writer_rejects_protected_repository_roots_before_writes(
+    monkeypatch, tmp_path, forbidden_relative
+):
+    protected_repository = (tmp_path / "protected-repository").absolute()
+    protected_repository.mkdir()
+    destination = protected_repository / forbidden_relative
+    monkeypatch.setattr(
+        CampaignRunner,
+        "_repository_root",
+        staticmethod(lambda: protected_repository),
+    )
+
+    with pytest.raises(ValueError, match="forbidden"):
+        write_sanitized_report(_passing_report_result(), destination)
+
+    assert not destination.exists()
+
+
+def test_report_writer_rejects_a_symlinked_parent_before_writes(tmp_path):
+    real_parent = (tmp_path / "real-report-parent").absolute()
+    real_parent.mkdir()
+    linked_parent = (tmp_path / "linked-report-parent").absolute()
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+    destination = linked_parent / "report.md"
+
+    with pytest.raises(ValueError, match="symlink"):
+        write_sanitized_report(_passing_report_result(), destination)
+
+    assert not (real_parent / "report.md").exists()
+
+
+def test_report_renders_closed_structured_verification_evidence(tmp_path):
+    text = write_sanitized_report(
+        _passing_report_result(), tmp_path / "report.md"
+    ).read_text("utf-8")
+
+    assert "Tested source tree: `" + "a" * 40 + "`" in text
+    assert "Verification result: `PASSED`" in text
+    assert "| `g4-offline-tests` | PASSED | 31 | 0 | 0 |" in text
+    assert "operator-supplied" in text
+    assert "does not independently prove command execution" in text
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expected_status"),
+    (
+        (None, "NOT_RECORDED"),
+        (_verification_evidence(failed_command_id="compileall"), "FAILED"),
+        (_verification_evidence(omit_command_id="diff-check"), "INCOMPLETE"),
+    ),
+)
+def test_missing_failed_or_partial_verification_cannot_report_combined_pass(
+    tmp_path, evidence, expected_status
+):
+    result = _passing_report_result(verification_evidence=evidence)
+
+    text = write_sanitized_report(
+        result, tmp_path / f"{expected_status}.md"
+    ).read_text("utf-8")
+
+    assert f"Verification result: `{expected_status}`" in text
+    assert "Combined G4 result | FAIL" in text
+
+
+def test_verification_evidence_rejects_unknown_commands_and_inconsistent_counts():
+    with pytest.raises(ValueError, match="command_id"):
+        VerificationCommandEvidenceV4(
+            command_id="arbitrary-shell",
+            outcome="PASSED",
+            passed_count=1,
+            failed_count=0,
+            skipped_count=0,
+        )
+    with pytest.raises(ValueError, match="counts"):
+        VerificationCommandEvidenceV4(
+            command_id="compileall",
+            outcome="PASSED",
+            passed_count=1,
+            failed_count=1,
+            skipped_count=0,
+        )
+    with pytest.raises(ValueError, match="outcome"):
+        VerificationCommandEvidenceV4(
+            command_id="compileall",
+            outcome=[],
+            passed_count=0,
+            failed_count=0,
+            skipped_count=0,
+        )
+
+
 def test_sanitized_report_contains_checked_metrics_but_no_private_material(tmp_path):
     thresholds = CampaignThresholdsV4(
         min_topics=10,
@@ -351,7 +583,7 @@ def test_sanitized_report_contains_checked_metrics_but_no_private_material(tmp_p
         thresholds=thresholds,
         release_gate=gate,
         calibration=calibration,
-        verification_status="PASSED",
+        verification_evidence=_verification_evidence(),
         approval_status="PENDING_OWNER_APPROVAL",
         evidence_scope="OFFLINE_FIXTURE",
     )
@@ -440,3 +672,5 @@ def test_evaluation_package_exports_the_task9_interfaces():
     assert evaluation.load_blind_decisions is load_blind_decisions
     assert evaluation.write_sanitized_report is write_sanitized_report
     assert evaluation.bind_blind_review_evidence is bind_blind_review_evidence
+    assert evaluation.VerificationCommandEvidenceV4 is VerificationCommandEvidenceV4
+    assert evaluation.VerificationEvidenceV4 is VerificationEvidenceV4

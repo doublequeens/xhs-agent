@@ -35,6 +35,7 @@ from .v4_campaign import (
     campaign_sha256,
 )
 from .v4_campaign_gate import CampaignThresholdsV4, ReleaseGateResult
+from .v4_campaign_runner import validate_campaign_artifact_path
 from .v4_comparison import (
     VariantBundle,
     _verified_png_bytes,
@@ -46,9 +47,18 @@ from .v4_comparison import (
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_REPORT_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ANONYMOUS_PAGE_RE = re.compile(r"^([AB]):([1-9][0-9]*)$")
+_SOURCE_TREE_ID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _VERSIONS = frozenset({"llm_scene_v3", "llm_scene_v4"})
 _REVIEWER_ROLES = frozenset({"independent-blind-reviewer"})
-_VERIFICATION_STATUSES = frozenset({"PASSED", "FAILED", "NOT_RECORDED"})
+_VERIFICATION_OUTCOMES = frozenset({"PASSED", "FAILED", "NOT_RUN"})
+_VERIFICATION_ORIGINS = frozenset({"OPERATOR_RECORDED"})
+_VERIFICATION_COMMAND_IDS = (
+    "g4-offline-tests",
+    "compileall",
+    "main-help",
+    "campaign-help",
+    "diff-check",
+)
 _APPROVAL_STATUSES = frozenset(
     {"PENDING_OWNER_APPROVAL", "OWNER_APPROVED", "OWNER_REJECTED"}
 )
@@ -67,6 +77,121 @@ def _hashed_payload(payload: Mapping[str, object]) -> dict[str, object]:
     body = dict(payload)
     body["canonical_sha256"] = campaign_sha256(body)
     return body
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationCommandEvidenceV4:
+    """One closed verification outcome; no raw command or log text is accepted."""
+
+    command_id: str
+    outcome: Literal["PASSED", "FAILED", "NOT_RUN"]
+    passed_count: int
+    failed_count: int
+    skipped_count: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.command_id) is not str
+            or self.command_id not in _VERIFICATION_COMMAND_IDS
+        ):
+            raise ValueError("verification command_id is not canonical")
+        if type(self.outcome) is not str or self.outcome not in _VERIFICATION_OUTCOMES:
+            raise ValueError("verification outcome is invalid")
+        counts = (self.passed_count, self.failed_count, self.skipped_count)
+        if any(type(count) is not int or count < 0 for count in counts):
+            raise ValueError("verification counts must be non-negative integers")
+        if self.outcome == "PASSED" and (
+            self.passed_count < 1 or self.failed_count != 0
+        ):
+            raise ValueError("PASSED verification counts are inconsistent")
+        if self.outcome == "FAILED" and self.failed_count < 1:
+            raise ValueError("FAILED verification counts are inconsistent")
+        if self.outcome == "NOT_RUN" and any(counts):
+            raise ValueError("NOT_RUN verification counts are inconsistent")
+
+    @classmethod
+    def from_mapping(
+        cls, payload: Mapping[str, object]
+    ) -> "VerificationCommandEvidenceV4":
+        if not isinstance(payload, Mapping) or set(payload) != {
+            "command_id",
+            "outcome",
+            "passed_count",
+            "failed_count",
+            "skipped_count",
+        }:
+            raise ValueError("verification command evidence has an invalid shape")
+        return cls(
+            command_id=payload["command_id"],
+            outcome=payload["outcome"],
+            passed_count=payload["passed_count"],
+            failed_count=payload["failed_count"],
+            skipped_count=payload["skipped_count"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationEvidenceV4:
+    """Operator-recorded verification bound to one tested source tree."""
+
+    source_tree_id: str
+    origin: Literal["OPERATOR_RECORDED"]
+    commands: tuple[VerificationCommandEvidenceV4, ...]
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        if (
+            type(self.source_tree_id) is not str
+            or not _SOURCE_TREE_ID_RE.fullmatch(self.source_tree_id)
+        ):
+            raise ValueError("verification source_tree_id must be a Git tree identity")
+        if type(self.origin) is not str or self.origin not in _VERIFICATION_ORIGINS:
+            raise ValueError("verification origin is invalid")
+        if type(self.commands) is not tuple or not self.commands:
+            raise ValueError("verification commands must be a non-empty tuple")
+        if any(
+            not isinstance(command, VerificationCommandEvidenceV4)
+            for command in self.commands
+        ):
+            raise ValueError("verification commands contain an invalid record")
+        command_ids = tuple(command.command_id for command in self.commands)
+        if len(set(command_ids)) != len(command_ids):
+            raise ValueError("verification command_id values must be unique")
+
+    @classmethod
+    def from_mapping(cls, payload: Mapping[str, object]) -> "VerificationEvidenceV4":
+        if not isinstance(payload, Mapping) or set(payload) != {
+            "source_tree_id",
+            "origin",
+            "commands",
+        }:
+            raise ValueError("verification evidence has an invalid shape")
+        commands = payload["commands"]
+        if not isinstance(commands, list):
+            raise ValueError("verification evidence commands must be a JSON array")
+        return cls(
+            source_tree_id=payload["source_tree_id"],
+            origin=payload["origin"],
+            commands=tuple(
+                VerificationCommandEvidenceV4.from_mapping(command)
+                for command in commands
+            ),
+        )
+
+    @property
+    def status(self) -> Literal["PASSED", "FAILED", "INCOMPLETE"]:
+        if any(command.outcome == "FAILED" for command in self.commands):
+            return "FAILED"
+        by_id = {command.command_id: command for command in self.commands}
+        if set(by_id) != set(_VERIFICATION_COMMAND_IDS) or any(
+            by_id[command_id].outcome != "PASSED"
+            for command_id in _VERIFICATION_COMMAND_IDS
+            if command_id in by_id
+        ):
+            return "INCOMPLETE"
+        return "PASSED"
 
 
 def _safe_report_token(value: str, *, label: str) -> str:
@@ -395,47 +520,59 @@ class BlindCampaignWorkspaceV4:
             raise ValueError("private identity mapping campaign binding mismatch")
         return record
 
+    def _validated_identity(self, case_id: str) -> BlindVariantIdentityV4:
+        binding = self._case_binding(case_id)
+        payload = _case_public_payload(
+            self.public_root, case_id, binding["blind_payload_sha256"]
+        )
+        record = self._identity_record(case_id)
+        identity_raw = record.get("identity")
+        sources = record.get("sources")
+        if not isinstance(identity_raw, dict) or set(identity_raw) != {"A", "B"}:
+            raise ValueError("private identity mapping is invalid")
+        if (
+            set(identity_raw.values()) != _VERSIONS
+            or not isinstance(sources, dict)
+            or set(sources) != _VERSIONS
+        ):
+            raise ValueError("private identity mapping must bind exact v3/v4 sources")
+        case = next(item for item in self.manifest.cases if item.case_id == case_id)
+        baseline = sources["llm_scene_v3"]
+        expected_baseline = [
+            {"page_id": page.page_id, "sha256": page.sha256}
+            for page in case.baseline_pages
+        ]
+        if not isinstance(baseline, dict) or baseline.get("pages") != expected_baseline:
+            raise ValueError("private identity baseline bytes do not match the campaign")
+        for side in ("A", "B"):
+            source = sources[identity_raw[side]]
+            variant = payload["variants"][side]
+            if not isinstance(source, dict):
+                raise ValueError("private identity source descriptor is invalid")
+            source_hashes = [
+                item.get("sha256")
+                for item in source.get("pages", ())
+                if isinstance(item, dict)
+            ]
+            public_hashes = [item["sha256"] for item in variant["pages"]]
+            if (
+                source_hashes != public_hashes
+                or source.get("contact_sheet_sha256")
+                != variant["contact_sheet"]["sha256"]
+            ):
+                raise ValueError(
+                    "private identity source bytes do not match the public payload"
+                )
+        return BlindVariantIdentityV4.create(identity_raw)
+
     def unseal_identities(self) -> dict[str, BlindVariantIdentityV4]:
         decisions = load_blind_decisions(self)
         if tuple(decision.case_id for decision in decisions) != self.case_ids:
             raise ValueError("all campaign decisions must be locked before identities can be unsealed")
         identities: dict[str, BlindVariantIdentityV4] = {}
-        manifest_cases = {case.case_id: case for case in self.manifest.cases}
         for decision in decisions:
             case_id = decision.case_id
-            binding = self._case_binding(case_id)
-            payload = _case_public_payload(
-                self.public_root, case_id, binding["blind_payload_sha256"]
-            )
-            record = self._identity_record(case_id)
-            identity_raw = record.get("identity")
-            sources = record.get("sources")
-            if not isinstance(identity_raw, dict) or set(identity_raw) != {"A", "B"}:
-                raise ValueError("private identity mapping is invalid")
-            if set(identity_raw.values()) != _VERSIONS or not isinstance(sources, dict) or set(sources) != _VERSIONS:
-                raise ValueError("private identity mapping must bind exact v3/v4 sources")
-            case = manifest_cases[case_id]
-            baseline = sources["llm_scene_v3"]
-            expected_baseline = [
-                {"page_id": page.page_id, "sha256": page.sha256}
-                for page in case.baseline_pages
-            ]
-            if not isinstance(baseline, dict) or baseline.get("pages") != expected_baseline:
-                raise ValueError("private identity baseline bytes do not match the campaign")
-            for side in ("A", "B"):
-                source = sources[identity_raw[side]]
-                variant = payload["variants"][side]
-                if not isinstance(source, dict):
-                    raise ValueError("private identity source descriptor is invalid")
-                source_hashes = [item.get("sha256") for item in source.get("pages", ()) if isinstance(item, dict)]
-                public_hashes = [item["sha256"] for item in variant["pages"]]
-                if (
-                    source_hashes != public_hashes
-                    or source.get("contact_sheet_sha256")
-                    != variant["contact_sheet"]["sha256"]
-                ):
-                    raise ValueError("private identity source bytes do not match the public payload")
-            identities[case_id] = BlindVariantIdentityV4.create(identity_raw)
+            identities[case_id] = self._validated_identity(case_id)
         return identities
 
 
@@ -453,10 +590,15 @@ def write_blind_workspace(
     expected_case_ids = tuple(case.case_id for case in manifest.cases)
     if set(bundles) != set(expected_case_ids) or len(bundles) != len(expected_case_ids):
         raise ValueError("comparison bundles must exactly match campaign case IDs")
-    output_root = Path(output_root)
+    output_root = validate_campaign_artifact_path(
+        output_root, label="blind campaign workspace"
+    )
     if output_root.exists() or output_root.is_symlink():
         raise FileExistsError(f"blind campaign workspace already exists: {output_root}")
     output_root.parent.mkdir(parents=True, exist_ok=True)
+    output_root = validate_campaign_artifact_path(
+        output_root, label="blind campaign workspace"
+    )
     staging = output_root.parent / f".{output_root.name}.{uuid.uuid4().hex}.staging"
     try:
         staging.mkdir(mode=0o700)
@@ -532,12 +674,13 @@ def write_blind_workspace(
             workspace_manifest,
             private=True,
         )
+        load_blind_workspace(manifest, staging)
         _rename_no_replace(staging, output_root)
     except BaseException:
         if staging.exists() and not staging.is_symlink():
             shutil.rmtree(staging, ignore_errors=True)
         raise
-    return load_blind_workspace(manifest, output_root)
+    return BlindCampaignWorkspaceV4(manifest=manifest, root=output_root)
 
 
 def load_blind_workspace(
@@ -565,6 +708,8 @@ def load_blind_workspace(
         ]
     ):
         raise ValueError("public campaign index does not match workspace binding")
+    for case_id in workspace.case_ids:
+        workspace._validated_identity(case_id)
     return workspace
 
 
@@ -688,7 +833,7 @@ class CampaignReportResultV4:
     thresholds: CampaignThresholdsV4
     release_gate: ReleaseGateResult
     calibration: CalibrationResult | None
-    verification_status: Literal["PASSED", "FAILED", "NOT_RECORDED"] = "NOT_RECORDED"
+    verification_evidence: VerificationEvidenceV4 | None = None
     approval_status: Literal[
         "PENDING_OWNER_APPROVAL", "OWNER_APPROVED", "OWNER_REJECTED"
     ] = "PENDING_OWNER_APPROVAL"
@@ -749,8 +894,8 @@ def write_sanitized_report(result: CampaignReportResultV4, path: Path) -> Path:
         raise ValueError("report_date must be an ISO calendar date") from error
     if result.reviewer_role not in _REVIEWER_ROLES:
         raise ValueError("reviewer_role is not an approved sanitized role")
-    if result.verification_status not in _VERIFICATION_STATUSES:
-        raise ValueError("verification_status is invalid")
+    if result.verification_evidence is not None:
+        result.verification_evidence.validate()
     if result.approval_status not in _APPROVAL_STATUSES:
         raise ValueError("approval_status is invalid")
     if result.evidence_scope not in _EVIDENCE_SCOPES:
@@ -767,6 +912,11 @@ def write_sanitized_report(result: CampaignReportResultV4, path: Path) -> Path:
         "MISSING"
         if result.calibration is None
         else "PASS" if result.calibration.gate_passed else "FAIL"
+    )
+    verification_status = (
+        "NOT_RECORDED"
+        if result.verification_evidence is None
+        else result.verification_evidence.status
     )
     rows = (
         ("topics", f">={thresholds.min_topics}", str(metrics.topic_count), metrics.topic_count >= thresholds.min_topics),
@@ -785,8 +935,33 @@ def write_sanitized_report(result: CampaignReportResultV4, path: Path) -> Path:
         if result.release_gate.gate_passed
         and result.calibration is not None
         and result.calibration.gate_passed
+        and verification_status == "PASSED"
         else "FAIL"
     )
+    if result.verification_evidence is None:
+        verification_lines = [
+            "- Verification result: `NOT_RECORDED`",
+            "- Tested source tree: `NOT_RECORDED`",
+            "- Evidence origin: `NOT_RECORDED`",
+        ]
+    else:
+        commands = {command.command_id: command for command in result.verification_evidence.commands}
+        verification_lines = [
+            f"- Verification result: `{verification_status}`",
+            f"- Tested source tree: `{result.verification_evidence.source_tree_id}`",
+            f"- Evidence origin: `{result.verification_evidence.origin}`",
+            "",
+            "| Command ID | Outcome | Passed | Failed | Skipped |",
+            "| --- | --- | ---: | ---: | ---: |",
+            *(
+                f"| `{command_id}` | {commands[command_id].outcome} | "
+                f"{commands[command_id].passed_count} | "
+                f"{commands[command_id].failed_count} | "
+                f"{commands[command_id].skipped_count} |"
+                for command_id in _VERIFICATION_COMMAND_IDS
+                if command_id in commands
+            ),
+        ]
     lines = [
         "# G4 Campaign Evaluation",
         "",
@@ -816,8 +991,8 @@ def write_sanitized_report(result: CampaignReportResultV4, path: Path) -> Path:
         "",
         "## Command and test evidence",
         "",
-        f"- Task 9 offline verification: `{result.verification_status}`",
-        "- Campaign command surface: `campaign-start/resume`, `blind-prepare`, `blind-decision`, `report`",
+        *verification_lines,
+        "- Trust boundary: this is an operator-supplied closed record; the report does not independently prove command execution.",
         "",
         "## Approval",
         "",
@@ -825,10 +1000,15 @@ def write_sanitized_report(result: CampaignReportResultV4, path: Path) -> Path:
         "- Offline fixtures and automated checks do not constitute a live G4 run or owner approval.",
         "",
     ]
-    destination = Path(path)
+    destination = validate_campaign_artifact_path(
+        path, label="sanitized report destination"
+    )
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"sanitized report already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    destination = validate_campaign_artifact_path(
+        destination, label="sanitized report destination"
+    )
     descriptor = os.open(
         destination,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -844,6 +1024,8 @@ def write_sanitized_report(result: CampaignReportResultV4, path: Path) -> Path:
 __all__ = [
     "BlindCampaignWorkspaceV4",
     "CampaignReportResultV4",
+    "VerificationCommandEvidenceV4",
+    "VerificationEvidenceV4",
     "bind_blind_review_evidence",
     "load_blind_decisions",
     "load_blind_workspace",
