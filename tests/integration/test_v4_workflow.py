@@ -60,10 +60,16 @@ def test_v4_graph_uses_v4_content_writer(monkeypatch, tmp_path):
 def test_shadow_terminal_never_invokes_a_database_factory(
     monkeypatch, tmp_path
 ):
-    def forbidden_writer(_state, *, database_factory=None):
+    def forbidden_database_factory(*_args, **_kwargs):
         raise AssertionError("shadow terminal invoked the production database factory")
 
-    monkeypatch.setattr(v4content_writer, "content_writer_v4_node", forbidden_writer)
+    # Keep the real v4 production writer installed. If shadow accidentally
+    # routes to it, its default manager construction fails immediately.
+    monkeypatch.setattr(
+        v4content_writer,
+        "XHSMemoryManager",
+        forbidden_database_factory,
+    )
     harness = V4Harness(monkeypatch, tmp_path)
     graph, config = harness.run_until_review_interrupt(
         run_mode="shadow", critic_passes=True
