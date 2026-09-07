@@ -3,7 +3,9 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+from memory.embedding import build_embedding_text
 from memory.memory_manager import XHSMemoryManager
+from memory.novelty_guard import TopicNoveltyGuard
 from src.nodes.v4.content_writer import content_writer_v4_node
 from tests.integration.v4_harness import approved_terminal_state
 
@@ -157,8 +159,12 @@ def test_v4_terminal_writes_existing_sqlite_and_vector_schemas(tmp_path: Path):
 
     assert len(vector.upserts) == 1
     upsert = vector.upserts[0]
+    persisted = manager.get_content_by_id(row["content_id"])
+    assert persisted is not None
+    assert upsert["content_id"] == persisted["content_id"] == row["content_id"]
+    assert upsert["embedding_text"] == persisted["embedding_text"]
     package = state["publish_package"]
-    assert upsert["embedding_text"] == " ".join(
+    expected_embedding_text = " ".join(
         [
             package["topic"],
             package["angle"],
@@ -168,6 +174,7 @@ def test_v4_terminal_writes_existing_sqlite_and_vector_schemas(tmp_path: Path):
             " ".join(package["hashtags"]),
         ]
     )
+    assert upsert["embedding_text"] == expected_embedding_text
     assert set(upsert["metadata"]) == EXPECTED_VECTOR_METADATA_KEYS
     assert upsert["metadata"]["domain"] == "beauty"
     assert upsert["metadata"]["subdomain"] == "skincare"
@@ -187,14 +194,28 @@ def test_v4_terminal_writes_existing_sqlite_and_vector_schemas(tmp_path: Path):
         }
     ]
 
-    vector.query_similar(
-        query_text="换季护肤",
+    novelty_result = TopicNoveltyGuard(vector).check_topic_angle(
+        topic=package["topic"],
+        angle=package["angle"],
+        title=package["title"],
+        target_group=package["target_group"],
+        core_pain=package["core_pain"],
         domain="beauty",
         subdomain="skincare",
+        n_results=3,
+    )
+    assert novelty_result.matched_history[0]["content_id"] == row["content_id"]
+    expected_query_text = build_embedding_text(
+        topic=package["topic"],
+        angle=package["angle"],
+        title=package["title"],
+        target_group=package["target_group"],
+        core_pain=package["core_pain"],
     )
     assert vector.queries == [
         {
-            "query_text": "换季护肤",
+            "query_text": expected_query_text,
+            "n_results": 3,
             "domain": "beauty",
             "subdomain": "skincare",
             "allow_global": False,
