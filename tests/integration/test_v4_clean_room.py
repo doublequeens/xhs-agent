@@ -96,7 +96,9 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
         }
     )
     config = harness.config()
-    connection = sqlite3.connect(checkpoint_path)
+    # LangGraph may checkpoint from its worker thread; mirror the production
+    # SQLite factory while keeping this database entirely under tmp_path.
+    connection = sqlite3.connect(checkpoint_path, check_same_thread=False)
     try:
         checkpointer = SqliteSaver(
             connection,
