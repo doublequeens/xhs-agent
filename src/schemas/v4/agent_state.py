@@ -111,6 +111,7 @@ class AgentStateV4(TypedDict, total=False):
 
     # --- v4 orchestration identity (set at run start, never switched) ---
     run_id: str
+    workflow_version: Literal["llm_scene_v4"]
     run_mode: Literal["production", "shadow"]
     source_run_id: Optional[str]
     candidate_id: str

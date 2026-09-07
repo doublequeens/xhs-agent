@@ -22,15 +22,22 @@ integration tests may monkeypatch any node before ``create_graph_v4``.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from langgraph.graph import END, StateGraph
 
 from src.editorial_carousel.graph_common import add_content_chain
-from src.graph import DEFAULT_CHECKPOINT_PATH, _create_checkpointer
+from src.evaluation.v4_campaign import (
+    CampaignCaseV4,
+    _regular_file_below,
+    _sha256_bytes,
+    _validate_source_contract,
+)
 from src.schemas.v4.agent_state import AgentStateV4
 from src.schemas.v4.revision import VisualExecutionInterrupted
+from src.visual_runtime.checkpointing import DEFAULT_CHECKPOINT_PATH, _create_checkpointer
 
 import src.nodes as nodes
 from src.nodes.v4 import assets as v4assets
@@ -62,11 +69,11 @@ def _get_v4_gateway() -> Any:
     return _V4_GATEWAY
 
 
-def _gateway_node(node_fn):
-    """Bind a visual node to the lazy default v4 gateway factory."""
+def _gateway_node(node_fn, *, gateway: Any | None = None):
+    """Bind a visual node to one injected gateway or the lazy default factory."""
 
     def wrapped(state):
-        return node_fn(state, gateway=_get_v4_gateway())
+        return node_fn(state, gateway=_get_v4_gateway() if gateway is None else gateway)
 
     wrapped.__name__ = getattr(node_fn, "__name__", "v4_gateway_node")
     return wrapped
@@ -179,23 +186,66 @@ def route_after_final_guard_v4(state: Mapping[str, Any]) -> str:
     raise ValueError("v4 final guard route requires an exact run mode")
 
 
-def create_graph_v4(checkpointer=None, checkpoint_path=DEFAULT_CHECKPOINT_PATH):
+def _read_verified_source_contract(case: CampaignCaseV4) -> dict[str, Any]:
+    """Load one path-safe, hash-bound campaign source at the v4 boundary."""
+
+    case.validate_integrity()
+    _, source_bytes = _regular_file_below(
+        case.source_contract_path,
+        root=case.baseline_bundle_path,
+        label="source contract",
+    )
+    if _sha256_bytes(source_bytes) != case.source_contract_sha256:
+        raise ValueError("source contract sha256 does not match campaign case")
+    _validate_source_contract(case, source_bytes)
+    return json.loads(source_bytes.decode("utf-8"))
+
+
+def build_campaign_initial_state(
+    case: CampaignCaseV4, *, thread_id: str
+) -> dict[str, Any]:
+    """Seed a v4-only shadow run from a verified, frozen campaign source."""
+
+    package = _read_verified_source_contract(case)
+    return {
+        "run_id": thread_id,
+        "workflow_version": "llm_scene_v4",
+        "run_mode": "shadow",
+        "source_run_id": case.case_id,
+        "candidate_id": "candidate-1",
+        "revision_id": "revision-1",
+        "revision": 1,
+        "publish_package": package,
+        "current_node": None,
+    }
+
+
+def create_graph_v4(
+    checkpointer=None,
+    checkpoint_path=DEFAULT_CHECKPOINT_PATH,
+    *,
+    entry_point: Literal["domain_router", "content_atomizer"] = "domain_router",
+    gateway: Any | None = None,
+    shadow_root=None,
+):
     """Build the ``llm_scene_v4`` workflow with v4-only visual routing."""
 
+    if entry_point not in {"domain_router", "content_atomizer"}:
+        raise ValueError(f"unsupported v4 graph entry point: {entry_point}")
     builder = StateGraph(AgentStateV4)
     # Shared content chain (domain routing through assembler), identical to v3.
-    add_content_chain(builder)
+    add_content_chain(builder, set_entry_point=entry_point == "domain_router")
 
     # --- v4 visual production nodes ---
     builder.add_node("content_atomizer", v4content.content_atomizer_node)
     builder.add_node("content_lock_builder", v4content.content_lock_builder_node)
     builder.add_node(
         "semantic_modeling",
-        _gateway_node(v4semantic.semantic_modeling_node),
+        _gateway_node(v4semantic.semantic_modeling_node, gateway=gateway),
     )
     builder.add_node(
         "visual_authoring",
-        _gateway_node(v4authoring.visual_authoring_node),
+        _gateway_node(v4authoring.visual_authoring_node, gateway=gateway),
     )
     builder.add_node("asset_resolver", v4assets.asset_resolver_node)
     builder.add_node(
@@ -206,16 +256,27 @@ def create_graph_v4(checkpointer=None, checkpoint_path=DEFAULT_CHECKPOINT_PATH):
     builder.add_node("generic_scene_renderer", v4render.render_node)
     builder.add_node("render_qa", v4render.render_qa_node)
     builder.add_node(
-        "visual_critic", _gateway_node(v4critic.aesthetic_critic_node)
+        "visual_critic", _gateway_node(v4critic.aesthetic_critic_node, gateway=gateway)
     )
     builder.add_node("review_workspace_builder", _review_workspace_builder_node)
     builder.add_node("human_review", v4human_review.human_review_node)
     builder.add_node("final_policy_guard", v4final_guard.final_policy_guard_v4_node)
-    builder.add_node("revision", v4revision.revision_node)
+    builder.add_node(
+        "revision", _gateway_node(v4revision.revision_node, gateway=gateway)
+    )
     # Terminal writers: production reuses the v3 memory writer; shadow writes
     # an isolated evaluation bundle and never reaches content_writer.
     builder.add_node("content_writer", nodes.content_writer_node)
-    builder.add_node("shadow_artifact_writer", v4shadow_writer.shadow_writer_node)
+    if shadow_root is None:
+        builder.add_node("shadow_artifact_writer", v4shadow_writer.shadow_writer_node)
+    else:
+        def shadow_writer(state):
+            return v4shadow_writer.shadow_writer_node(state, shadow_root=shadow_root)
+
+        builder.add_node("shadow_artifact_writer", shadow_writer)
+
+    if entry_point == "content_atomizer":
+        builder.set_entry_point("content_atomizer")
 
     # --- v4 visual production chain ---
     builder.add_edge("assembler", "content_atomizer")
@@ -294,6 +355,7 @@ def create_graph_v4(checkpointer=None, checkpoint_path=DEFAULT_CHECKPOINT_PATH):
 
 __all__ = [
     "VisualExecutionInterrupted",
+    "build_campaign_initial_state",
     "create_graph_v4",
     "route_after_asset_resolver_v4",
     "route_after_design_qa_v4",

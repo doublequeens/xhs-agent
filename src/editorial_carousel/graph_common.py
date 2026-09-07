@@ -35,7 +35,7 @@ def next_node(state: AgentState) -> Literal["R1_REFLECTOR", "R2_COMPLIANCE", "HA
     return next_node_value
 
 
-def add_content_chain(builder) -> None:
+def add_content_chain(builder, *, set_entry_point: bool = True) -> None:
     """Add the shared domain/topic/writing chain and its edges to ``builder``."""
 
     builder.add_node("domain_router", nodes.domain_router_node)
@@ -86,7 +86,8 @@ def add_content_chain(builder) -> None:
         },
     )
     builder.add_edge("hashtag", "assembler")
-    builder.set_entry_point("domain_router")
+    if set_entry_point:
+        builder.set_entry_point("domain_router")
 
 
 __all__ = ["add_content_chain"]

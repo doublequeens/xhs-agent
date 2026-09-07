@@ -21,6 +21,7 @@ from uuid import uuid4
 from PIL import Image
 from pydantic import BaseModel, ValidationError
 
+from src.schemas.v4.revision import RevisionEventV4
 from src.visual_ai.protocols import (
     InvocationPolicy,
     InvocationRequest,
@@ -459,6 +460,13 @@ class VisualLLMGateway:
         self.jitter = jitter or (lambda _attempt: random.random())
         self.monotonic = monotonic
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+
+    def record_revision_event(
+        self, run_id: str, event: RevisionEventV4
+    ) -> RevisionEventV4:
+        """Persist one exact graph revision through the gateway-owned ledger."""
+
+        return self.ledger.record_revision_event(run_id, event)
 
     def invoke_structured(
         self,

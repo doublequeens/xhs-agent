@@ -212,7 +212,9 @@ def _select_upstream_failures(failures: tuple[NormalizedFailureV4, ...]) -> tupl
     return selected
 
 
-def revision_node(state: Mapping[str, Any]) -> dict[str, Any]:
+def revision_node(
+    state: Mapping[str, Any], *, gateway: Any | None = None
+) -> dict[str, Any]:
     """Derive one repair request, append one event, and publish no human route."""
     if not isinstance(state, Mapping):
         raise TypeError("v4 revision node requires a state mapping")
@@ -257,6 +259,14 @@ def revision_node(state: Mapping[str, Any]) -> dict[str, Any]:
         page_brief_set=_first_value(state, "page_brief_set", "page_briefs"),
         carousel_design_plan=_first_value(state, "carousel_design_plan_v4", "carousel_design_plan"),
     )
+    if gateway is not None:
+        run_id = state.get("run_id")
+        if type(run_id) is not str or not run_id:
+            raise ValueError("v4 revision ledger persistence requires run_id")
+        recorder = getattr(gateway, "record_revision_event", None)
+        if not callable(recorder):
+            raise ValueError("v4 revision gateway cannot persist durable events")
+        recorder(run_id, event)
     route = _ROUTE_FOR_LAYER[request.target_layer]
     return {
         "revision_request_v4": request, "revision_history_v4": (*history, event),

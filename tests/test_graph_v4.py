@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -22,6 +24,34 @@ def graph_signature(graph) -> dict:
             for edge in model.edges
         ),
     }
+
+
+def test_v4_graph_import_isolated_from_v3_graph_in_a_fresh_process():
+    """A campaign graph module must load even when the v3 graph is forbidden."""
+
+    source = """
+import builtins
+import sys
+
+real_import = builtins.__import__
+
+def guarded_import(name, *args, **kwargs):
+    if name == 'src.graph' or name.startswith('src.graph.'):
+        raise AssertionError('src.graph must not be imported by graph_v4')
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = guarded_import
+import src.graph_v4
+assert 'src.graph' not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", source],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_extracting_common_graph_keeps_v3_node_and_edge_snapshot():
@@ -79,6 +109,37 @@ def test_v4_graph_keeps_every_shared_content_chain_node():
         for edge in create_graph_v4(checkpointer=InMemorySaver()).get_graph().edges
     }
     assert "assembler->content_atomizer" in v4_edges
+
+
+def test_v4_graph_defaults_to_domain_router(monkeypatch):
+    """Production v4 keeps the frozen shared-content entry unless explicitly changed."""
+
+    import src.nodes as nodes
+    from src.graph_v4 import create_graph_v4
+
+    class EntryReached(RuntimeError):
+        pass
+
+    calls: list[str] = []
+
+    def domain_router(_state):
+        calls.append("domain_router")
+        raise EntryReached("domain_router")
+
+    monkeypatch.setattr(nodes, "domain_router_node", domain_router)
+    graph = create_graph_v4(checkpointer=InMemorySaver())
+    with pytest.raises(EntryReached, match="domain_router"):
+        graph.invoke({}, {"configurable": {"thread_id": "default-entry"}})
+    assert calls == ["domain_router"]
+
+
+def test_v4_graph_rejects_an_unknown_entry_point():
+    """A misspelled campaign mode cannot silently start the production graph."""
+
+    from src.graph_v4 import create_graph_v4
+
+    with pytest.raises(ValueError, match="unsupported v4 graph entry point"):
+        create_graph_v4(checkpointer=InMemorySaver(), entry_point="assembler")
 
 
 def test_v4_visual_routing_is_not_shared_with_v3():

@@ -370,6 +370,15 @@ git commit -m "feat: wire v4 production persistence"
 
 ### Task 5: Move checkpoint plumbing out of the v3 graph module
 
+> G4 execution update: the shared factory, trusted serializer/cache and lifecycle
+> helpers were already extracted to `src/visual_runtime/checkpointing.py` in
+> commit `4555958`, with fresh-process v4 import-isolation coverage. Reuse that
+> module and its existing `_create_checkpointer` interface; do not create a
+> second `src/runtime/checkpointing.py`. During G5, verify the remaining CLI
+> import wiring and rerun the relevant tests against the cutover changes. The
+> original steps below are the historical extraction plan, not a second task
+> to implement from scratch.
+
 **Files:**
 - Create: `src/runtime/__init__.py`
 - Create: `src/runtime/checkpointing.py`

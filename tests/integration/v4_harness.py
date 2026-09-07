@@ -36,13 +36,22 @@ class HarnessStopped(Exception):
 class V4Harness:
     """Build one v4 graph around a real prebuilt review world."""
 
-    def __init__(self, monkeypatch, tmp_path: Path, *, thread_id: str = "thread-1"):
+    def __init__(
+        self,
+        monkeypatch,
+        tmp_path: Path,
+        *,
+        thread_id: str = "thread-1",
+        candidate_id: str = "candidate-a",
+    ):
         from tests.review.test_v4_workspace import _inputs
 
         self.monkeypatch = monkeypatch
         self.tmp_path = tmp_path
         self.thread_id = thread_id
-        self.inputs = _inputs(tmp_path / "world", run_id=thread_id)
+        self.inputs = _inputs(
+            tmp_path / "world", run_id=thread_id, candidate_id=candidate_id
+        )
         identity = self.inputs.artifact_paths.identity
         self.candidate_id = identity.candidate_id
         self.revision_id = identity.revision_id

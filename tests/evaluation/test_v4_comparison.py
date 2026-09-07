@@ -1,7 +1,8 @@
-"""Blind A/B comparison: anonymized payload, private identity, contact sheets."""
+"""Blind A/B comparison: anonymized complete-carousel review packages."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -12,34 +13,49 @@ from src.evaluation.v4_comparison import (
     VariantBundle,
     VariantPage,
     build_blind_report,
-    compose_contact_sheets,
+    compose_blind_package,
 )
 
 
-def _bundle(version: str, *, topic: str, passed: bool = True) -> VariantBundle:
+def _image_bundle(tmp_path: Path, version: str, *, pages: int, topic: str = "早C晚A") -> VariantBundle:
+    from PIL import Image
+
+    image_dir = tmp_path / version
+    image_dir.mkdir()
+    page_paths = []
+    for ordinal in range(1, pages + 1):
+        path = image_dir / f"private-{version}-{ordinal}.png"
+        Image.new("RGB", (60, 80), (ordinal, 0, 0)).save(path, format="PNG")
+        page_paths.append(
+            VariantPage(
+                page_id=f"{version}-source-{ordinal}",
+                image_path=path,
+                hard_qa_passed=True,
+                evidence={"private_source": str(path)},
+            )
+        )
+    contact_sheet_path = image_dir / f"private-{version}-contact.png"
+    Image.new("RGB", (120, 80), "#FFFFFF").save(contact_sheet_path, format="PNG")
     return VariantBundle(
         workflow_version=version,
         topic=topic,
-        pages=(
-            VariantPage(
-                page_id="page-1",
-                image_path=Path(f"/tmp/{version}-1.png"),
-                hard_qa_passed=passed,
-                evidence={"q3_passed": passed, "attempts": 2, "revision_rounds": 1},
-            ),
-        ),
+        pages=tuple(page_paths),
+        contact_sheet_path=contact_sheet_path,
         attempts=2,
         latency_ms=1200,
         revision_rounds=1,
     )
 
 
-def _pair() -> tuple[VariantBundle, VariantBundle]:
-    return _bundle("llm_scene_v3", topic="早C晚A"), _bundle("llm_scene_v4", topic="早C晚A")
+def _pair(tmp_path: Path) -> tuple[VariantBundle, VariantBundle]:
+    return (
+        _image_bundle(tmp_path, "llm_scene_v3", pages=1),
+        _image_bundle(tmp_path, "llm_scene_v4", pages=1),
+    )
 
 
-def test_blind_report_hides_variant_identity():
-    v3, v4 = _pair()
+def test_blind_report_hides_variant_identity(tmp_path):
+    v3, v4 = _pair(tmp_path)
     report = build_blind_report(v3, v4, seed="case-1")
     assert set(report.variants) == {"A", "B"}
     public = report.public_payload_json()
@@ -48,12 +64,12 @@ def test_blind_report_hides_variant_identity():
     assert "早C晚A" not in public  # topic stays private too
     parsed = json.loads(public)
     for payload in parsed["variants"].values():
-        assert set(payload) >= {"pages", "attempts", "latency_ms", "revision_rounds"}
-        assert payload["pages"][0]["hard_qa_passed"] is True
+        assert payload["page_count"] == 1
+        assert payload["pages"] == [{"ordinal": 1}]
 
 
-def test_identity_is_private_and_seed_deterministic():
-    v3, v4 = _pair()
+def test_identity_is_private_and_seed_deterministic(tmp_path):
+    v3, v4 = _pair(tmp_path)
     first = build_blind_report(v3, v4, seed="case-1")
     second = build_blind_report(v3, v4, seed="case-1")
     assert first.identity == second.identity
@@ -65,22 +81,67 @@ def test_identity_is_private_and_seed_deterministic():
     assert "llm_scene_v3" not in first.public_payload_json()
 
 
-def test_contact_sheets_compose_side_by_side(tmp_path):
-    from PIL import Image
+def test_blind_package_preserves_every_page_when_counts_differ(tmp_path):
+    baseline = _image_bundle(tmp_path, "baseline", pages=5)
+    candidate = _image_bundle(tmp_path, "candidate", pages=7)
+    report = build_blind_report(baseline, candidate, seed="case-01")
 
-    for name in ("v3", "v4"):
-        Image.new("RGB", (60, 80), "#FF0000" if name == "v3" else "#00FF00").save(
-            tmp_path / f"{name}.png"
-        )
-    v3 = _bundle("llm_scene_v3", topic="t")
-    v4 = _bundle("llm_scene_v4", topic="t")
-    v3 = VariantBundle(**{**v3.__dict__, "pages": (VariantPage(page_id="page-1", image_path=tmp_path / "v3.png", hard_qa_passed=True),)})
-    v4 = VariantBundle(**{**v4.__dict__, "pages": (VariantPage(page_id="page-1", image_path=tmp_path / "v4.png", hard_qa_passed=True),)})
-    report = build_blind_report(v3, v4, seed="s")
-    out = compose_contact_sheets(report, tmp_path / "sheets")
-    assert len(out) == 1
-    sheet = Image.open(out[0])
-    assert sheet.size == (120, 80)
-    left = sheet.crop((0, 0, 60, 80)).getpixel((30, 40))
-    right = sheet.crop((60, 0, 120, 80)).getpixel((30, 40))
-    assert {left, right} == {(255, 0, 0), (0, 255, 0)}
+    package = compose_blind_package(report, tmp_path / "blind")
+
+    assert len(package.variant_page_paths["A"]) + len(package.variant_page_paths["B"]) == 12
+    assert sorted(report.variants[label]["page_count"] for label in ("A", "B")) == [5, 7]
+    assert {path.name for path in package.contact_sheet_paths.values()} == {"contact-sheet.png"}
+    assert all(
+        path.parent.name == "pages"
+        for paths in package.variant_page_paths.values()
+        for path in paths
+    )
+    for label, source_paths in report.image_paths.items():
+        for copied, source in zip(package.variant_page_paths[label], source_paths, strict=True):
+            assert copied.read_bytes() == source.read_bytes()
+            assert hashlib.sha256(copied.read_bytes()).hexdigest() == hashlib.sha256(
+                source.read_bytes()
+            ).hexdigest()
+
+
+def test_public_tree_contains_no_private_identity_or_source_path(tmp_path):
+    baseline = _image_bundle(tmp_path, "baseline", pages=1, topic="private topic")
+    candidate = _image_bundle(tmp_path, "candidate", pages=1, topic="private topic")
+    report = build_blind_report(baseline, candidate, seed="run-private-01")
+
+    package = compose_blind_package(report, tmp_path / "blind")
+
+    public_text = "\n".join(
+        path.read_text("utf-8") for path in package.root.rglob("*.json")
+    )
+    assert "llm_scene" not in public_text
+    assert "private topic" not in public_text
+    assert str(tmp_path) not in public_text
+    assert "run-" not in public_text
+    assert "baseline" not in public_text
+    assert "candidate" not in public_text
+    assert all("identity" not in path.name for path in package.root.rglob("*"))
+
+
+def test_blind_package_rejects_symlinked_source_image(tmp_path):
+    baseline = _image_bundle(tmp_path, "baseline", pages=1)
+    candidate = _image_bundle(tmp_path, "candidate", pages=1)
+    symlink = tmp_path / "baseline" / "linked-page.png"
+    symlink.symlink_to(baseline.pages[0].image_path)
+    baseline = VariantBundle(
+        **{**baseline.__dict__, "pages": (VariantPage("linked", symlink, True),)}
+    )
+    report = build_blind_report(baseline, candidate, seed="case-01")
+
+    with pytest.raises(ValueError, match="symlink"):
+        compose_blind_package(report, tmp_path / "blind")
+
+
+def test_blind_package_rejects_existing_public_root(tmp_path):
+    report = build_blind_report(*_pair(tmp_path), seed="case-01")
+    public_root = tmp_path / "blind"
+    public_root.mkdir()
+    (public_root / "payload.json").write_text("existing", encoding="utf-8")
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        compose_blind_package(report, public_root)

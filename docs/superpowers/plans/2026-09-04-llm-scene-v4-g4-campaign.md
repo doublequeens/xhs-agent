@@ -47,7 +47,7 @@
 - `tests/evaluation/test_v4_comparison.py::image_bundle` creates a contact sheet plus the requested number
   of 1080x1440 PNG pages; `bundle_pair` returns two such bundles with different private workflow labels.
 - `tests/evaluation/test_v4_campaign_gate.py::valid_campaign` returns a fully rehashed manifest/evidence
-  pair; `replace_first_decision` and `with_attempt` rebuild the affected parent hashes after changing the
+  pair plus a real temporary `AttemptLedger`; helpers rebuild affected parent hashes after changing the
   selected leaf so tests distinguish internally consistent bad evidence from raw hash tampering.
 - `tests/integration/test_v4_campaign_entry.py::install_content_nodes` replaces every reachable node with
   deterministic recording functions and terminates after the first visual node; `config` returns the
@@ -303,15 +303,15 @@ git commit -m "fix: compare complete v4 campaign carousels"
 
 **Interfaces:**
 - Consumes: `CampaignManifestV4`, `CampaignEvidenceV4`, quality manifest mapping
-- Produces: `evaluate_release_gate(quality_manifest, campaign_manifest, evidence) -> ReleaseGateResult`
-- Produces: `derive_campaign_metrics(manifest: CampaignManifestV4, evidence: CampaignEvidenceV4) -> CampaignMetricsV4`
+- Produces: `evaluate_release_gate(quality_manifest, campaign_manifest, evidence, *, attempt_ledger: AttemptLedger) -> ReleaseGateResult`
+- Produces: `derive_campaign_metrics(manifest: CampaignManifestV4, evidence: CampaignEvidenceV4, *, attempt_ledger: AttemptLedger) -> CampaignMetricsV4`
 
 - [ ] **Step 1: Write failing evidence-derived Gate tests**
 
 ```python
 def test_release_gate_derives_counts_and_ratio_from_cases(valid_campaign):
-    manifest, evidence, quality = valid_campaign(topics=10, v4_pages=80, v4_wins=8)
-    result = evaluate_release_gate(quality, manifest, evidence)
+    manifest, evidence, quality, ledger = valid_campaign(topics=10, v4_pages=80, v4_wins=8)
+    result = evaluate_release_gate(quality, manifest, evidence, attempt_ledger=ledger)
     assert result.gate_passed is True
     assert result.metrics.topic_count == 10
     assert result.metrics.v4_page_count == 80
@@ -319,16 +319,16 @@ def test_release_gate_derives_counts_and_ratio_from_cases(valid_campaign):
 
 
 def test_release_gate_rejects_tampered_decision_hash(valid_campaign):
-    manifest, evidence, quality = valid_campaign(topics=10, v4_pages=80, v4_wins=10)
+    manifest, evidence, quality, ledger = valid_campaign(topics=10, v4_pages=80, v4_wins=10)
     changed = evidence.model_copy(update={"cases": replace_first_decision(evidence.cases)})
     with pytest.raises(ValueError, match="canonical_sha256"):
-        evaluate_release_gate(quality, manifest, changed)
+        evaluate_release_gate(quality, manifest, changed, attempt_ledger=ledger)
 
 
 def test_release_gate_rejects_open_or_over_deadline_attempt(valid_campaign):
-    manifest, evidence, quality = valid_campaign(topics=10, v4_pages=80, v4_wins=10)
-    changed = with_attempt(evidence, status="RUNNING", latency_ms=60001)
-    result = evaluate_release_gate(quality, manifest, changed)
+    manifest, evidence, quality, ledger = valid_campaign(topics=10, v4_pages=80, v4_wins=10)
+    add_open_or_over_deadline_attempt(ledger, evidence.cases[0])
+    result = evaluate_release_gate(quality, manifest, evidence, attempt_ledger=ledger)
     assert result.gate_passed is False
     assert any("terminal" in reason or "60000" in reason for reason in result.reasons)
 ```
@@ -342,10 +342,14 @@ Expected: collection fails because `v4_campaign_gate` does not exist.
 - [ ] **Step 3: Implement metric derivation and fail-closed verification**
 
 ```python
-def evaluate_release_gate(quality_manifest, campaign_manifest, evidence):
+def evaluate_release_gate(quality_manifest, campaign_manifest, evidence, *, attempt_ledger):
     evidence.validate_integrity(campaign_manifest)
     thresholds = CampaignThresholdsV4.model_validate(quality_manifest["campaign"])
-    metrics = derive_campaign_metrics(campaign_manifest, evidence)
+    metrics = derive_campaign_metrics(
+        campaign_manifest,
+        evidence,
+        attempt_ledger=attempt_ledger,
+    )
     reasons = list(metrics.integrity_failures)
     if metrics.topic_count < thresholds.min_topics:
         reasons.append(f"campaign covered {metrics.topic_count} topics; requires {thresholds.min_topics}")
@@ -356,7 +360,11 @@ def evaluate_release_gate(quality_manifest, campaign_manifest, evidence):
     return ReleaseGateResult(gate_passed=not reasons, metrics=metrics, reasons=tuple(reasons))
 ```
 
-Derive attempts and latency by projecting all ledger events referenced by evidence. Reject `RUNNING`, `UNKNOWN_AFTER_CRASH`, missing terminal events, unexpected run/candidate identities, extra cases, missing decisions, duplicate topic fingerprints, hash drift, over-budget revisions and any critical regression.
+Enumerate every `AttemptStarted` in the supplied ledger for each evidence-bound run/candidate, project every
+attempt, require the evidence attempt-ID set and projection hashes to match that complete ledger set exactly,
+and derive attempt counts, latency and revision lineage only from those projections. Reject `RUNNING`,
+`UNKNOWN_AFTER_CRASH`, missing terminal sequences, unexpected run/candidate identities, extra cases, missing
+decisions, duplicate topic fingerprints, hash drift, over-budget revisions and any critical regression.
 
 - [ ] **Step 4: Remove the caller-supplied aggregate Gate signature**
 
@@ -586,7 +594,10 @@ The real graph driver uses the v4 visual-only graph and existing SQLite checkpoi
 
 - [ ] **Step 4: Extract attempt projections and terminal shadow evidence**
 
-For each manifest case, read only Attempt Ledger events matching the recorded run/candidate IDs, project every attempt with `AttemptLedger.projection`, verify the shadow manifest/page hashes, count v4 pages, and serialize `CampaignCaseEvidenceV4`. Unknown/open attempts remain visible and fail the Gate.
+For each manifest case, read only Attempt Ledger events matching the recorded run/candidate IDs, project every
+attempt with `AttemptLedger.projection`, and serialize each `AttemptEvidenceV4` as its attempt ID plus canonical
+projection hash. Verify the shadow manifest/page hashes and count v4 pages. Unknown/open attempts remain in the
+ledger set and fail the Gate; the Gate receives that same ledger explicitly and rejects any omitted reference.
 
 - [ ] **Step 5: Replace the `return 2` branch with explicit real execution**
 
@@ -646,7 +657,7 @@ def test_freeze_baseline_copies_source_and_every_page_with_hashes(v3_source, tmp
 
 def test_campaign_loader_uses_frozen_case_after_checkpoint_is_unavailable(frozen_case, monkeypatch):
     monkeypatch.setattr("src.graph.create_graph", lambda *args, **kwargs: pytest.fail("v3 graph loaded"))
-    assert read_verified_source_contract(frozen_case)["title"] == frozen_case.expected_title
+    assert read_verified_source_contract(frozen_case)["title"] == "冻结标题"
 ```
 
 - [ ] **Step 2: Run baseline tests and verify the module is absent**

@@ -1,19 +1,12 @@
-import atexit
 import os
-import sqlite3
 from pathlib import Path
-from threading import Lock
 from typing import Any, Literal, Mapping
 
 from pydantic import BaseModel
 
 from langgraph.graph import StateGraph, END
-try:
-    from langgraph.checkpoint.sqlite import SqliteSaver
-except ModuleNotFoundError:  # pragma: no cover - exercised in tests via injection
-    SqliteSaver = None
 
-from src.checkpoint_serde import checkpoint_serializer, trusted_schema_classes
+from src.checkpoint_serde import trusted_schema_classes
 
 from src.schemas import AgentState
 import src.nodes as nodes
@@ -25,10 +18,13 @@ from src.nodes.node_p_visual_critic import route_after_visual_critic
 
 from src.editorial_carousel.graph_common import add_content_chain
 from src.editorial_carousel.graph_common import next_node  # noqa: F401 - shared-chain re-export
-
-DEFAULT_CHECKPOINT_PATH = Path("checkpoints.sqlite")
-_CHECKPOINTERS: dict[Path, tuple[sqlite3.Connection, object]] = {}
-_CHECKPOINTER_LOCK = Lock()
+from src.visual_runtime.checkpointing import (
+    DEFAULT_CHECKPOINT_PATH,
+    _create_checkpointer,
+    close_checkpointers,
+    delete_all_checkpoints,
+    delete_checkpoint_thread,
+)
 
 # ---------------------------------------------------------------------------
 # llm_scene_v3 dynamic visual production wiring helpers
@@ -196,87 +192,6 @@ def _trusted_schema_classes() -> list[type[BaseModel]]:
     """Backward-compatible delegate to the shared serializer factory."""
 
     return trusted_schema_classes()
-
-
-def _create_checkpointer(checkpoint_path=DEFAULT_CHECKPOINT_PATH):
-    if SqliteSaver is None:
-        raise ModuleNotFoundError(
-            "langgraph.checkpoint.sqlite is required unless create_graph receives a checkpointer."
-        )
-    resolved_path = Path(checkpoint_path).expanduser().resolve()
-    with _CHECKPOINTER_LOCK:
-        cached = _CHECKPOINTERS.get(resolved_path)
-        if cached is not None:
-            return cached[1]
-
-        # Allow our own pydantic schema classes to deserialize from checkpoint
-        # without LangGraph's per-node "unregistered type" warning.
-        serde = checkpoint_serializer()
-        conn = sqlite3.connect(resolved_path, check_same_thread=False)
-        checkpointer = SqliteSaver(conn, serde=serde)
-        checkpointer.setup()
-        _CHECKPOINTERS[resolved_path] = (conn, checkpointer)
-        return checkpointer
-
-
-# Tables SqliteSaver may create that are keyed by thread_id. Older versions also
-# keep a separate ``checkpoint_blobs`` table; we delete from whichever exist so a
-# clear works across checkpoint schema versions.
-_CHECKPOINT_TABLES = ("checkpoints", "writes", "checkpoint_blobs")
-
-
-def _existing_checkpoint_tables(conn: sqlite3.Connection) -> list[str]:
-    rows = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?, ?, ?)",
-        _CHECKPOINT_TABLES,
-    ).fetchall()
-    return [row[0] for row in rows]
-
-
-def delete_checkpoint_thread(thread_id: str, checkpoint_path=DEFAULT_CHECKPOINT_PATH) -> None:
-    """Delete all checkpoints + writes for one thread_id."""
-    checkpointer = _create_checkpointer(checkpoint_path)
-    checkpointer.delete_thread(thread_id)
-
-
-def delete_all_checkpoints(checkpoint_path=DEFAULT_CHECKPOINT_PATH) -> int:
-    """Delete every checkpoint/write row. Returns the count of deleted checkpoint rows.
-
-    Opens a short-lived connection rather than mutating the cached checkpointer so
-    the wipe is a single transaction.
-    """
-    resolved_path = Path(checkpoint_path).expanduser().resolve()
-    conn = sqlite3.connect(resolved_path)
-    try:
-        tables = _existing_checkpoint_tables(conn)
-        deleted = 0
-        with conn:
-            for table in tables:
-                if table == "checkpoints":
-                    cur = conn.execute(f"DELETE FROM {table}")
-                    deleted = cur.rowcount
-                else:
-                    conn.execute(f"DELETE FROM {table}")
-        return deleted
-    finally:
-        conn.close()
-
-
-def close_checkpointers(checkpoint_path=None) -> None:
-    with _CHECKPOINTER_LOCK:
-        if checkpoint_path is None:
-            cached_items = list(_CHECKPOINTERS.items())
-            _CHECKPOINTERS.clear()
-        else:
-            resolved_path = Path(checkpoint_path).expanduser().resolve()
-            cached = _CHECKPOINTERS.pop(resolved_path, None)
-            cached_items = [] if cached is None else [(resolved_path, cached)]
-
-    for _path, (conn, _checkpointer) in cached_items:
-        conn.close()
-
-
-atexit.register(close_checkpointers)
 
 
 def create_graph(checkpointer=None, checkpoint_path=DEFAULT_CHECKPOINT_PATH):
