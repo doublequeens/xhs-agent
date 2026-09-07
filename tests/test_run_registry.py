@@ -31,7 +31,7 @@ def test_create_and_update_run_preserves_identity_and_uses_utc(registry):
     created = registry.create_run("thread-a", "通勤防晒")
     updated = registry.update_run(
         "thread-a",
-        status="interrupted",
+        execution_state="INTERRUPTED_RETRYABLE",
         domain="beauty",
         subdomain="skincare",
         topic_summary="防晒后底妆卡粉怎么办",
@@ -46,11 +46,21 @@ def test_create_and_update_run_preserves_identity_and_uses_utc(registry):
     assert datetime.fromisoformat(updated.created_at.replace("Z", "+00:00")).tzinfo == timezone.utc
 
 
+def test_ordinary_create_run_defaults_to_v4_production_running(registry):
+    run = registry.create_run("ordinary-v4", "防晒")
+
+    assert (run.workflow_version, run.run_mode, run.execution_state) == (
+        "llm_scene_v4",
+        "production",
+        "RUNNING",
+    )
+
+
 def test_resumable_filter_order_and_completed_history(registry):
     registry.create_run("thread-first", "A")
     registry.create_run("thread-second", "B")
-    registry.update_run("thread-first", status="completed")
-    registry.update_run("thread-second", status="awaiting_review")
+    registry.update_run("thread-first", execution_state="COMPLETED")
+    registry.update_run("thread-second", execution_state="WAITING_HUMAN")
 
     assert [run.thread_id for run in registry.list_resumable()] == ["thread-second"]
     assert [run.thread_id for run in registry.list_recent()] == ["thread-second", "thread-first"]
@@ -60,17 +70,17 @@ def test_same_thread_resume_updates_one_registry_record_through_completion(regis
     created = registry.create_run("thread-resume", "合成回归")
     registry.update_run(
         "thread-resume",
-        status="awaiting_review",
+        execution_state="WAITING_HUMAN",
         last_node="ASSET_RESOLVER",
     )
     registry.update_run(
         "thread-resume",
-        status="interrupted",
+        execution_state="INTERRUPTED_RETRYABLE",
         last_node="EDITORIAL_CAROUSEL_RENDERER",
     )
     completed = registry.update_run(
         "thread-resume",
-        status="completed",
+        execution_state="COMPLETED",
         last_node="MEMORY_UPDATER",
     )
 
@@ -103,7 +113,7 @@ def test_error_truncation_and_compact_display_hide_full_thread_id(registry):
     run = registry.create_run("xhs_conversation_20260713T063200_abcdef", "通勤防晒")
     run = registry.update_run(
         run.thread_id,
-        status="interrupted",
+        execution_state="INTERRUPTED_RETRYABLE",
         last_node="TITLE_RANKER",
         error_summary=summary,
     )
@@ -150,7 +160,7 @@ def test_delete_run_removes_only_named_thread(registry):
 def test_delete_all_removes_every_run(registry):
     registry.create_run("thread-a", "A")
     registry.create_run("thread-b", "B")
-    registry.update_run("thread-b", status="completed")
+    registry.update_run("thread-b", execution_state="COMPLETED")
 
     assert registry.delete_all() == 2
     assert registry.list_recent() == []
@@ -159,8 +169,8 @@ def test_delete_all_removes_every_run(registry):
 def test_delete_all_with_status_filter_keeps_others(registry):
     registry.create_run("thread-a", "A")
     registry.create_run("thread-b", "B")
-    registry.update_run("thread-a", status="completed")
-    registry.update_run("thread-b", status="interrupted")
+    registry.update_run("thread-a", execution_state="COMPLETED")
+    registry.update_run("thread-b", execution_state="INTERRUPTED_RETRYABLE")
 
     assert registry.delete_all(statuses=("completed",)) == 1
     remaining = [r.thread_id for r in registry.list_recent()]

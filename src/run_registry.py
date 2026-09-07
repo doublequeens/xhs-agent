@@ -200,7 +200,7 @@ class RunRegistry:
         focus_keyword: str | None = None,
         *,
         status: RunStatus | object = _UNSET,
-        workflow_version: WorkflowVersion = "llm_scene_v3",
+        workflow_version: WorkflowVersion = "llm_scene_v4",
         run_mode: RunMode = "production",
         execution_state: ExecutionState | object = _UNSET,
         domain: str | None = None,
@@ -402,7 +402,7 @@ class RunRegistry:
                 None if focus_keyword is _UNSET else cast(str | None, focus_keyword),
                 status=status,
                 workflow_version=(
-                    "llm_scene_v3"
+                    "llm_scene_v4"
                     if workflow_version is _UNSET
                     else cast(WorkflowVersion, workflow_version)
                 ),

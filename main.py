@@ -20,11 +20,9 @@ from src.editorial_carousel.legacy import (
 )
 from src.editorial_carousel.publish_profile import resolve_publish_package_profile
 from src.editorial_carousel.workflow_selection import (
-    build_graph_for_context,
     build_graph_for_run,
     select_workflow_context,
 )
-from src.graph import create_graph
 from src.visual_runtime.checkpointing import (
     DEFAULT_CHECKPOINT_PATH,
     delete_all_checkpoints,
@@ -41,6 +39,7 @@ from src.run_registry import (
     LEGACY_STATUS_TO_EXECUTION,
     RunRegistry,
     RunRegistryError,
+    RunMode,
     V4_RESUMABLE_EXECUTION_STATES,
     WorkflowVersion,
     exception_summary,
@@ -55,25 +54,12 @@ PUBLISH_EXPORT_RETRYABLE_ERROR = (
 _LEGACY_DOMAIN_HYDRATION_WARNED = False
 
 
-def _create_v3_graph():
-    """Build the existing production graph without changing its public symbol."""
-
-    return create_graph()
-
-
 def _create_v4_graph():
     """Import the v4 graph only after a v4 run has been selected."""
 
     from src.graph_v4 import create_graph_v4
 
     return create_graph_v4()
-
-
-def _graph_factories():
-    return {
-        "llm_scene_v3": _create_v3_graph,
-        "llm_scene_v4": _create_v4_graph,
-    }
 
 
 def build_thread_id(explicit_id: str | None, now: datetime | None = None) -> str:
@@ -198,16 +184,6 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--subdomain", type=str, help="Explicit subdomain for the selected domain")
     run_group = parser.add_mutually_exclusive_group()
     run_group.add_argument("--new", action="store_true", help="Force a new agent run")
-    run_group.add_argument(
-        "--visual-workflow",
-        choices=("llm_scene_v3", "llm_scene_v4"),
-        help="Select the visual workflow for a new run (default llm_scene_v3)",
-    )
-    run_group.add_argument(
-        "--shadow-v4-from",
-        metavar="RUN",
-        help="Seed a new linked llm_scene_v4 shadow run from a v3 run's assembler copy",
-    )
     run_group.add_argument("--resume", nargs="?", const="", metavar="RUN", help="Resume by run ID or thread ID")
     run_group.add_argument("--thread-id", type=str, help="Existing conversation thread ID to resume")
     parser.add_argument("--runs", action="store_true", help="List the latest 20 runs and exit")
@@ -368,7 +344,8 @@ def create_initial_state(args: argparse.Namespace) -> dict:
         "review_feedback": None,
         "review_round": 0,
         "review_route": None,
-        "editorial_workflow_version": "llm_scene_v3",
+        "editorial_workflow_version": "llm_scene_v4",
+        "workflow_version": "llm_scene_v4",
         "legacy_editorial_checkpoint": False,
         "data_writed": None,
     }
@@ -444,26 +421,25 @@ def _is_missing_selected_v4_graph(error: BaseException) -> bool:
 def _prepare_run_for_resume(registry: RunRegistry, run: AgentRun) -> AgentRun:
     """Validate and mark an explicitly selected run without losing v4 state."""
 
-    if run.workflow_version == "llm_scene_v4":
-        if run.execution_state not in V4_RESUMABLE_EXECUTION_STATES:
-            raise RunRegistryError(
-                f"v4 run {run.thread_id!r} in state {run.execution_state} cannot be resumed"
-            )
-        state = (
-            "WAITING_HUMAN"
-            if run.execution_state == "WAITING_HUMAN"
-            else "RUNNING"
+    if run.workflow_version != "llm_scene_v4":
+        raise RunRegistryError(
+            "old checkpoint workflow_version="
+            f"{run.workflow_version!r} is unsupported; remove the old checkpoint "
+            "and create a new llm_scene_v4 run"
         )
-        return _update_run_lifecycle(
-            registry,
-            run.thread_id,
-            execution_state=state,
-            error_summary=None,
+    if run.execution_state not in V4_RESUMABLE_EXECUTION_STATES:
+        raise RunRegistryError(
+            f"v4 run {run.thread_id!r} in state {run.execution_state} cannot be resumed"
         )
+    state = (
+        "WAITING_HUMAN"
+        if run.execution_state == "WAITING_HUMAN"
+        else "RUNNING"
+    )
     return _update_run_lifecycle(
         registry,
         run.thread_id,
-        status="running",
+        execution_state=state,
         error_summary=None,
     )
 
@@ -530,15 +506,41 @@ def _print_run_choices(runs: list[AgentRun], output_fn=print) -> None:
     output_fn("输入任务编号恢复；输入 n 新建任务；输入 q 退出。")
 
 
+def create_new_v4_run(
+    registry: RunRegistry,
+    *,
+    thread_id: str,
+    focus_keyword: str | None,
+    run_mode: RunMode = "production",
+) -> AgentRun:
+    """Persist a new v4 identity before selecting or constructing its graph."""
+
+    return registry.create_run(
+        thread_id,
+        focus_keyword,
+        workflow_version="llm_scene_v4",
+        run_mode=run_mode,
+        execution_state="RUNNING",
+    )
+
+
 def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, output_fn=print):
     if args.new:
         thread_id = build_thread_id(None)
-        registry.create_run(thread_id, args.focus_keyword)
+        create_new_v4_run(
+            registry,
+            thread_id=thread_id,
+            focus_keyword=args.focus_keyword,
+        )
         return thread_id, True
     if args.thread_id:
         existing = registry.get_by_thread_id(args.thread_id)
-        if existing is not None:
-            _prepare_run_for_resume(registry, existing)
+        if existing is None:
+            raise RunRegistryError(
+                f"old checkpoint {args.thread_id!r} is unsupported; remove it and "
+                "create a new llm_scene_v4 run"
+            )
+        _prepare_run_for_resume(registry, existing)
         return args.thread_id, False
     if args.resume not in (None, ""):
         run = registry.get_by_thread_id(args.resume)
@@ -551,14 +553,22 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
     runs = registry.list_resumable()
     if not runs:
         thread_id = build_thread_id(None)
-        registry.create_run(thread_id, args.focus_keyword)
+        create_new_v4_run(
+            registry,
+            thread_id=thread_id,
+            focus_keyword=args.focus_keyword,
+        )
         return thread_id, True
     _print_run_choices(runs, output_fn)
     while True:
         choice = input_fn("请选择：").strip().lower()
         if choice == "n":
             thread_id = build_thread_id(None)
-            registry.create_run(thread_id, args.focus_keyword)
+            create_new_v4_run(
+                registry,
+                thread_id=thread_id,
+                focus_keyword=args.focus_keyword,
+            )
             return thread_id, True
         if choice == "q":
             return None
@@ -1169,46 +1179,6 @@ def stream_graph_until_stop(
             return export_completed_publish_package(graph, config)
 
 
-def _extract_v3_assembler_copy(source_thread_id: str):
-    """Read one validated assembler copy from a frozen v3 run checkpoint."""
-
-    graph = _create_v3_graph()
-    state = graph.get_state({"configurable": {"thread_id": source_thread_id}})
-    values = state.values if state is not None else None
-    package = values.get("publish_package") if isinstance(values, Mapping) else None
-    if not isinstance(package, Mapping) or not package:
-        return None
-    resolve_publish_package_profile(package)
-    return dict(package)
-
-
-def _seed_v4_shadow_run(registry: RunRegistry, args: argparse.Namespace):
-    """Create one linked v4 shadow run seeded from a v3 source run.
-
-    Returns ``(thread_id, seed_package, source_run_id)``.  The source run's
-    registry row and frozen v3 graph are only read, never mutated.
-    """
-
-    source_run = _resolve_run(registry, args.shadow_v4_from)
-    if source_run is None:
-        raise RunRegistryError(f"找不到 shadow 源任务：{args.shadow_v4_from}")
-    if source_run.workflow_version != "llm_scene_v3":
-        raise RunRegistryError("--shadow-v4-from requires an llm_scene_v3 source run")
-    seed_package = _extract_v3_assembler_copy(source_run.thread_id)
-    if seed_package is None:
-        raise RunRegistryError(
-            f"源任务 {source_run.thread_id} 的 checkpoint 缺少可用的 assembler 副本"
-        )
-    thread_id = build_thread_id(None)
-    registry.create_run(
-        thread_id,
-        args.focus_keyword,
-        workflow_version="llm_scene_v4",
-        run_mode="shadow",
-    )
-    return thread_id, seed_package, str(source_run.run_id)
-
-
 def main():
     args = parse_cli_args()
     try:
@@ -1243,17 +1213,10 @@ def main():
             run_v4_review_cli(args, registry)
             return
 
-        seed_package = None
-        source_run_id = None
-        shadow_mode = getattr(args, "shadow_v4_from", None) is not None
-        if shadow_mode:
-            thread_id, seed_package, source_run_id = _seed_v4_shadow_run(registry, args)
-            is_new = True
-        else:
-            selection = select_run(registry, args)
-            if selection is None:
-                return
-            thread_id, is_new = selection
+        selection = select_run(registry, args)
+        if selection is None:
+            return
+        thread_id, is_new = selection
 
         init_message = "Starting Xiaohongshu Agent"
         if args.provider:
@@ -1275,40 +1238,34 @@ def main():
         workflow_context = select_workflow_context(
             registry,
             thread_id,
-            requested_version=(
-                "llm_scene_v4"
-                if shadow_mode
-                else getattr(args, "visual_workflow", None)
-            ),
-            run_mode="shadow" if shadow_mode else None,
+            requested_version="llm_scene_v4",
+            run_mode="production",
         )
         if persisted_run is None:
-            graph = build_graph_for_context(
-                workflow_context,
-                v3_factory=_create_v3_graph,
-                v4_factory=_create_v4_graph,
+            raise RunRegistryError(
+                f"old checkpoint {thread_id!r} is unsupported; remove it and "
+                "create a new llm_scene_v4 run"
             )
-        else:
-            graph = build_graph_for_run(persisted_run, _graph_factories())
+        graph = build_graph_for_run(
+            persisted_run,
+            {"llm_scene_v4": _create_v4_graph},
+        )
         graph_ready = True
 
         database = XHSMemoryManager("data/xhs_memory.db")
         database.init_db("memory/schema.sql")
         initial_state = create_initial_state(args)
         initial_state["run_output_dir"] = _resolve_run_output_dir(thread_id)
-        if workflow_context.workflow_version == "llm_scene_v4":
-            initial_state.update(
-                {
-                    "run_id": thread_id,
-                    "run_mode": workflow_context.run_mode,
-                    "candidate_id": "candidate-1",
-                    "revision_id": "revision-1",
-                    "revision": 1,
-                    "source_run_id": source_run_id,
-                }
-            )
-            if seed_package is not None:
-                initial_state["publish_package"] = dict(seed_package)
+        initial_state.update(
+            {
+                "run_id": thread_id,
+                "run_mode": workflow_context.run_mode,
+                "candidate_id": "candidate-1",
+                "revision_id": "revision-1",
+                "revision": 1,
+                "source_run_id": None,
+            }
+        )
         config = build_run_config(thread_id)
         current_state, run_input = load_versioned_run(
             graph,
@@ -1323,8 +1280,6 @@ def main():
         if not current_state.values:
             if not is_new and args.resume is not None:
                 raise RunRegistryError("所选任务的 LangGraph checkpoint 不存在，请使用 --new 创建新任务")
-            if registry.get_by_thread_id(thread_id) is None:
-                registry.create_run(thread_id, args.focus_keyword)
             print("No existing state found, starting a new run...")
         else:
             _mark_loaded_run_running(
