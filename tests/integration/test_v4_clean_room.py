@@ -103,7 +103,13 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
             serde=checkpoint_serializer(),
         )
         checkpointer.setup()
-        graph = graph_v4_module.create_graph_v4(checkpointer=checkpointer)
+        # The harness replaces every model-backed node with deterministic
+        # stubs.  Still pass an inert gateway explicitly so graph construction
+        # cannot fall through to the production Gemini factory.
+        graph = graph_v4_module.create_graph_v4(
+            checkpointer=checkpointer,
+            gateway=object(),
+        )
 
         # Use the production stream loop so the registry records the real
         # WAITING_HUMAN lifecycle rather than a test-only status mutation.
