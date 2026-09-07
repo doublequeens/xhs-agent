@@ -329,7 +329,7 @@ def create_initial_state(args: argparse.Namespace) -> dict:
         "r2_output": None,
         "final_content": None,
         "hashtags": None,
-        # llm_scene_v3 dynamic visual production slots are seeded empty; the
+        # llm_scene_v4 dynamic visual production slots are seeded empty; the
         # pipeline populates them as content_atomizer -> visual_director ->
         # ... -> visual_critic runs.
         "content_atom_set": None,
