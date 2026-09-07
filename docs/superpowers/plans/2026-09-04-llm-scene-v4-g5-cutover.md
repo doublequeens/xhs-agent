@@ -12,7 +12,11 @@
 
 ## Global Constraints
 
-- Do not begin G5 cutover until the Task 9 G4 report is human-approved.
+- Owner sequencing update (2026-09-07): proceed with v4 production cutover now,
+  without waiting for the comparative G4 baseline campaign. G4 remains an
+  optional, separately authorized quality study; it has NOT passed and no
+  human-approved G4 report exists. This changes rollout sequencing only, not
+  any hard QA, Human Review, Final Guard, persistence or campaign thresholds.
 - New production runs use only `llm_scene_v4`; `--campaign` never becomes a `main.py` argument.
 - Existing v1/v2/v3 checkpoints are unsupported and are not converted.
 - Keep `memory/schema.sql`, Chroma collection `xhs_contents`, embedding text and current vector metadata fields compatible.
@@ -22,6 +26,8 @@
 - Shadow/campaign runs never call the production writer.
 - Do not delete checkpoint/database/output files. The user will delete old checkpoints after cutover.
 - Preserve the user's uncommitted virality scorer changes.
+- Run all Python/tests in fresh temporary source snapshots; never use existing
+  main/worktree databases or copy `.env` into a test snapshot.
 
 ## File Map
 
@@ -613,7 +619,8 @@ git commit -m "feat: add v4 new-run rollback switch"
 - Create: `tests/integration/test_v4_clean_room.py`
 
 **Interfaces:**
-- Consumes: approved G4 report and Tasks 1–7
+- Consumes: the owner sequencing update above and verified Tasks 1–7; document
+  the unexecuted comparative G4 study honestly rather than claiming its approval
 - Produces: current v4-only operational documentation and full verification evidence
 
 - [ ] **Step 1: Write a clean-room test with temporary state roots**
