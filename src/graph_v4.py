@@ -261,7 +261,9 @@ def create_graph_v4(
     builder.add_node("review_workspace_builder", _review_workspace_builder_node)
     builder.add_node("human_review", v4human_review.human_review_node)
     builder.add_node("final_policy_guard", v4final_guard.final_policy_guard_v4_node)
-    builder.add_node("revision", v4revision.revision_node)
+    builder.add_node(
+        "revision", _gateway_node(v4revision.revision_node, gateway=gateway)
+    )
     # Terminal writers: production reuses the v3 memory writer; shadow writes
     # an isolated evaluation bundle and never reaches content_writer.
     builder.add_node("content_writer", nodes.content_writer_node)

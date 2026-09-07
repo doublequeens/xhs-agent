@@ -175,7 +175,7 @@ compile 或测试命令；archive 不复制 `.env` 或 ignored runtime data。ma
 这里必须使用 canonical `/private/tmp` 路径：
 
 ```bash
-git diff --check
+git diff --cached --check
 export G4_SOURCE_TREE="$(git write-tree)"
 export G4_TEST_ROOT="$(mktemp -d /private/tmp/xhs-g4-verify.XXXXXX)"
 git archive "$G4_SOURCE_TREE" | tar -x -C "$G4_TEST_ROOT"

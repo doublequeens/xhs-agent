@@ -31,7 +31,11 @@ from src.run_registry import AgentRun, RunRegistry
 from src.schemas.v4.publishing import ShadowManifestV4
 from src.schemas.v4.runtime import AttemptStarted, canonical_json
 from src.visual_ai.protocols import InvocationPolicy
-from src.visual_runtime.attempt_ledger import AttemptLedger
+from src.visual_runtime.attempt_ledger import (
+    AttemptLedger,
+    AttemptLedgerError,
+    CampaignLedgerBinding,
+)
 
 
 _TERMINAL = frozenset({"COMPLETED", "FAILED_FATAL", "INTERRUPTED_EXHAUSTED"})
@@ -106,27 +110,37 @@ class _CampaignCaseStore:
         self.path = self.root / "case-events.jsonl"
         self.binding_path = self.root / "campaign-binding.json"
 
-    def bind(self, manifest: CampaignManifestV4) -> None:
+    def bind(
+        self,
+        manifest: CampaignManifestV4,
+        ledger_binding: CampaignLedgerBinding,
+        *,
+        create: bool,
+    ) -> None:
         """Bind this output root to one immutable campaign before any case use."""
 
-        binding = {
-            "campaign_id": manifest.campaign_id,
-            "campaign_manifest_sha256": manifest.canonical_sha256,
-        }
+        binding = ledger_binding.to_json_dict()
+        if (
+            binding["campaign_id"] != manifest.campaign_id
+            or binding["campaign_manifest_sha256"] != manifest.canonical_sha256
+        ):
+            raise ValueError("campaign ledger binding differs from the requested manifest")
         if self.binding_path.exists():
             try:
                 existing = json.loads(self.binding_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as error:
                 raise ValueError("campaign binding is unreadable") from error
             if existing != binding:
-                raise ValueError("campaign binding differs from the requested manifest")
+                raise ValueError("campaign binding differs from the exact execution ledger")
             return
+        if not create or self.path.exists():
+            raise ValueError("campaign binding is missing from existing campaign state")
         self.root.mkdir(parents=True, exist_ok=True)
         try:
             with self.binding_path.open("x", encoding="utf-8") as stream:
                 json.dump(binding, stream, ensure_ascii=False, sort_keys=True)
         except FileExistsError:
-            self.bind(manifest)
+            self.bind(manifest, ledger_binding, create=False)
 
     def latest(self) -> dict[str, _CaseRecord]:
         if not self.path.exists():
@@ -211,7 +225,10 @@ class CampaignRunner:
         self.graph_driver = graph_driver
         self.output_root = Path(output_root)
         self.case_store = _CampaignCaseStore(self.output_root)
-        self.attempt_ledger = attempt_ledger
+        self.attempt_ledger = attempt_ledger or AttemptLedger(
+            registry.path, result_root=self.output_root / "attempt-results"
+        )
+        self._validate_shared_store()
 
     @classmethod
     def production(
@@ -289,6 +306,14 @@ class CampaignRunner:
             or not stat.S_ISREG(events_info.st_mode)
         ):
             raise ValueError("existing campaign state must use real files and directories")
+        case_store = _CampaignCaseStore(root)
+        try:
+            inspected_binding = AttemptLedger.inspect_campaign_binding(
+                registry_path, manifest.campaign_id, manifest.canonical_sha256
+            )
+            case_store.bind(manifest, inspected_binding, create=False)
+        except AttemptLedgerError as error:
+            raise ValueError(str(error)) from error
         registry = RunRegistry(registry_path)
         try:
             ledger = AttemptLedger(registry_path, result_root=root / "attempt-results")
@@ -299,9 +324,10 @@ class CampaignRunner:
                 output_root=root,
                 attempt_ledger=ledger,
             )
-            runner.case_store.bind(manifest)
+            runner._require_campaign_binding()
             if not runner.case_store.latest():
                 raise ValueError("existing campaign state contains no case evidence")
+            runner._validate_registry_cases(require_complete=True)
             return runner
         except BaseException:
             registry.close()
@@ -344,6 +370,92 @@ class CampaignRunner:
 
         return Path(__file__).resolve().parents[2]
 
+    @staticmethod
+    def _local_store_identity(path: Path) -> tuple[str, int, int]:
+        try:
+            resolved = Path(path).resolve(strict=True)
+            info = resolved.stat()
+        except (OSError, RuntimeError) as error:
+            raise ValueError("campaign registry/ledger store identity is unavailable") from error
+        return str(resolved), int(info.st_dev), int(info.st_ino)
+
+    def _validate_shared_store(self) -> None:
+        registry_identity = self._local_store_identity(self.registry.path)
+        ledger_identity = self._local_store_identity(self.attempt_ledger.path)
+        if registry_identity != ledger_identity:
+            raise ValueError("campaign registry and AttemptLedger must use the same SQLite store")
+
+    def _ensure_campaign_binding(self) -> CampaignLedgerBinding:
+        """Create a binding only for a genuinely new output root."""
+
+        self._validate_shared_store()
+        existing_output = self.case_store.binding_path.exists() or self.case_store.path.exists()
+        try:
+            if existing_output:
+                binding = self.attempt_ledger.require_campaign_binding(
+                    self.manifest.campaign_id, self.manifest.canonical_sha256
+                )
+                self.case_store.bind(self.manifest, binding, create=False)
+            else:
+                binding = self.attempt_ledger.bind_campaign(
+                    self.manifest.campaign_id, self.manifest.canonical_sha256
+                )
+                self.case_store.bind(self.manifest, binding, create=True)
+        except AttemptLedgerError as error:
+            raise ValueError(str(error)) from error
+        return binding
+
+    def _require_campaign_binding(self) -> CampaignLedgerBinding:
+        self._validate_shared_store()
+        try:
+            binding = self.attempt_ledger.require_campaign_binding(
+                self.manifest.campaign_id, self.manifest.canonical_sha256
+            )
+        except AttemptLedgerError as error:
+            raise ValueError(str(error)) from error
+        self.case_store.bind(self.manifest, binding, create=False)
+        return binding
+
+    def _validate_registry_cases(self, *, require_complete: bool) -> None:
+        """Require exact v4/shadow registry rows for recorded campaign cases."""
+
+        latest = self.case_store.latest()
+        expected_by_thread = {
+            self.thread_id(case): case for case in self.manifest.cases
+        }
+        prefix = f"g4-{self.manifest.campaign_id}-"
+        campaign_rows = {
+            run.thread_id: run
+            for run in self.registry.list_recent(None)
+            if run.thread_id.startswith(prefix)
+        }
+        recorded_threads = {record.run_id for record in latest.values()}
+        if set(campaign_rows) != recorded_threads:
+            raise ValueError("campaign registry rows must exactly match recorded cases")
+        if require_complete and recorded_threads != set(expected_by_thread):
+            raise ValueError("campaign registry rows must exactly match manifest cases")
+        if not recorded_threads.issubset(expected_by_thread):
+            raise ValueError("campaign registry contains an unrelated campaign case")
+        cases_by_id = {case.case_id: case for case in self.manifest.cases}
+        for case_id, record in latest.items():
+            case = cases_by_id.get(case_id)
+            run = campaign_rows.get(record.run_id)
+            if (
+                case is None
+                or run is None
+                or record.run_id != self.thread_id(case)
+                or record.candidate_id != "candidate-1"
+                or run.workflow_version != "llm_scene_v4"
+                or run.run_mode != "shadow"
+                or run.focus_keyword != case.case_id
+                or run.domain != case.domain
+                or run.subdomain != case.subdomain
+                or run.execution_state != record.status
+            ):
+                raise ValueError(
+                    f"campaign case {case_id} registry identity does not match exact v4/shadow evidence"
+                )
+
     def thread_id(self, case: CampaignCaseV4) -> str:
         return f"g4-{self.manifest.campaign_id}-{case.case_id}"
 
@@ -358,6 +470,9 @@ class CampaignRunner:
 
     def _record_outcome(self, case: CampaignCaseV4, run: AgentRun, outcome: Any) -> None:
         status, values = self._outcome(outcome)
+        candidate_id = values.get("candidate_id", "candidate-1")
+        if candidate_id != "candidate-1":
+            raise ValueError("campaign graph returned a non-canonical candidate identity")
         if status == "WAITING_HUMAN":
             self.registry.update_run(run.thread_id, execution_state="WAITING_HUMAN", last_node="human_review")
         elif status == "COMPLETED":
@@ -366,13 +481,14 @@ class CampaignRunner:
             self.registry.update_run(run.thread_id, execution_state="RUNNING")
         bundle = values.get("shadow_bundle_path")
         self.case_store.append(_CaseRecord(
-            case.case_id, run.thread_id, str(values.get("candidate_id", "candidate-1")), status,
+            case.case_id, run.thread_id, candidate_id, status,
             None if bundle is None else str(bundle),
         ))
 
     def start_pending_cases(self) -> CampaignProgressV4:
         self.manifest.validate_integrity()
-        self.case_store.bind(self.manifest)
+        self._ensure_campaign_binding()
+        self._validate_registry_cases(require_complete=False)
         latest = self.case_store.latest()
         for case in self.manifest.cases:
             # A candidate identity is immutable campaign evidence.  A rerun must
@@ -396,6 +512,7 @@ class CampaignRunner:
                 self.case_store.append(_CaseRecord(case.case_id, run.thread_id, "candidate-1", "FAILED_FATAL", error=f"{type(error).__name__}: {error}"))
                 if not isinstance(error, Exception):
                     raise
+        self._validate_registry_cases(require_complete=True)
         return self.progress()
 
     def resume_case(self, case_id: str, intent: Mapping[str, Any]) -> CampaignProgressV4:
@@ -409,7 +526,8 @@ class CampaignRunner:
         if not isinstance(intent, Mapping) or intent.get("action") not in _CAMPAIGN_REVIEW_ACTIONS:
             raise ValueError("campaign review action must be APPROVE or AESTHETIC_OVERRIDE")
         self.manifest.validate_integrity()
-        self.case_store.bind(self.manifest)
+        self._require_campaign_binding()
+        self._validate_registry_cases(require_complete=True)
         cases = {case.case_id: case for case in self.manifest.cases}
         if case_id not in cases:
             raise ValueError("campaign case_id is not in the frozen manifest")
@@ -432,6 +550,8 @@ class CampaignRunner:
         return self.progress()
 
     def progress(self) -> CampaignProgressV4:
+        self._require_campaign_binding()
+        self._validate_registry_cases(require_complete=False)
         latest = self.case_store.latest().values()
         return CampaignProgressV4(
             campaign_id=self.manifest.campaign_id,
@@ -445,7 +565,8 @@ class CampaignRunner:
         """Return one completed, manifest-bound shadow bundle for comparison only."""
 
         self.manifest.validate_integrity()
-        self.case_store.bind(self.manifest)
+        self._require_campaign_binding()
+        self._validate_registry_cases(require_complete=True)
         if case_id not in {case.case_id for case in self.manifest.cases}:
             raise ValueError("campaign case_id is not in the frozen manifest")
         record = self.case_store.latest().get(case_id)
@@ -499,7 +620,8 @@ class CampaignRunner:
     def collect_evidence(self) -> CampaignEvidenceV4:
         if self.attempt_ledger is None:
             raise ValueError("campaign evidence requires the same AttemptLedger used by the gateway")
-        self.case_store.bind(self.manifest)
+        self._require_campaign_binding()
+        self._validate_registry_cases(require_complete=True)
         latest = self.case_store.latest()
         cases: list[dict[str, Any]] = []
         for case in self.manifest.cases:

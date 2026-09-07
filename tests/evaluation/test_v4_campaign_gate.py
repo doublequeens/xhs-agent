@@ -22,6 +22,7 @@ from src.evaluation.v4_campaign import (
 )
 from src.evaluation.v4_campaign_gate import derive_campaign_metrics, evaluate_release_gate
 from src.schemas.v4.runtime import AttemptStarted, canonical_json
+from src.schemas.v4.revision import FailureFingerprintV4, RevisionEventV4
 from src.visual_runtime.attempt_ledger import AttemptLedger
 
 
@@ -93,6 +94,37 @@ def _append_attempt(
     return started.attempt_id
 
 
+def _revision_event(
+    case_id: str,
+    ordinal: int,
+    *,
+    candidate_id: str,
+    target_layer: str = "AESTHETIC",
+) -> RevisionEventV4:
+    fingerprint = FailureFingerprintV4.create(
+        node="V4_VISUAL_CRITIC" if target_layer == "AESTHETIC" else "V4_RENDER_QA",
+        page_id=f"page-{ordinal}",
+        failure_code=(
+            "AESTHETIC_REVIEW_FAILED"
+            if target_layer == "AESTHETIC"
+            else "RENDER_OVERFLOW"
+        ),
+        affected_fragment_ids=(),
+        geometry_region=None,
+    )
+    return RevisionEventV4.create(
+        candidate_id=candidate_id,
+        revision_id=f"repair-{case_id}-{ordinal}",
+        prior_revision_id=(
+            None if ordinal == 1 else f"repair-{case_id}-{ordinal - 1}"
+        ),
+        fingerprint=fingerprint,
+        target_layer=target_layer,
+        affected_pages=(fingerprint.page_id,),
+        operation="REVIEW_AESTHETIC" if target_layer == "AESTHETIC" else "RERENDER",
+    )
+
+
 @pytest.fixture
 def valid_campaign(tmp_path):
     ledgers: list[AttemptLedger] = []
@@ -136,6 +168,7 @@ def valid_campaign(tmp_path):
         manifest = CampaignManifestV4.create(
             {"campaign_id": "g4-gate-test", "thresholds_sha256": hashlib.sha256(quality_bytes).hexdigest(), "cases": manifest_cases}
         )
+        ledger.bind_campaign(manifest.campaign_id, manifest.canonical_sha256)
         for index, manifest_case in enumerate(manifest.cases):
             page_count = page_quotient + (index < page_remainder)
             pages = [
@@ -151,7 +184,16 @@ def valid_campaign(tmp_path):
             decision = BlindDecisionV4.create(
                 {"case_id": manifest_case.case_id, "decision": f"{winner}_BETTER", "blind_payload_sha256": _sha256(f"blind-{manifest_case.case_id}")}
             )
-            run_id, candidate_id = f"run-{manifest_case.case_id}", f"candidate-{manifest_case.case_id}"
+            run_id, candidate_id = f"run-{manifest_case.case_id}", "candidate-a"
+            for revision_ordinal in range(1, aesthetic_revisions + 1):
+                ledger.record_revision_event(
+                    run_id,
+                    _revision_event(
+                        manifest_case.case_id,
+                        revision_ordinal,
+                        candidate_id=candidate_id,
+                    ),
+                )
             revisions = [(f"revision-{manifest_case.case_id}-0", None)] + [
                 (f"revision-{manifest_case.case_id}-{revision}", f"revision-{manifest_case.case_id}-{revision - 1}")
                 for revision in range(1, aesthetic_revisions + 1)
@@ -268,15 +310,39 @@ def test_release_gate_derives_revision_lineage_and_rejects_over_budget(valid_cam
     assert any("aesthetic" in reason for reason in result.reasons)
 
 
-def test_release_gate_rejects_non_root_revision_with_missing_parent(valid_campaign):
-    manifest, evidence, quality, ledger = valid_campaign()
+def test_release_gate_counts_only_canonical_aesthetic_revision_events(valid_campaign):
+    manifest, evidence, quality, ledger = valid_campaign(aesthetic_revisions=2)
+    case = evidence.cases[0]
+    ledger.record_revision_event(
+        case.run_id,
+        _revision_event(
+            case.case_id,
+            3,
+            candidate_id=case.candidate_id,
+            target_layer="RENDER",
+        ),
+    )
+
+    result = evaluate_release_gate(
+        quality, manifest, evidence, attempt_ledger=ledger
+    )
+
+    assert len(ledger.revision_events(case.run_id, case.candidate_id)) == 3
+    assert result.gate_passed is True
+    assert result.metrics.max_aesthetic_revisions == 2
+
+
+def test_release_gate_never_infers_aesthetic_budget_from_attempt_revision_ids(
+    valid_campaign,
+):
+    manifest, evidence, quality, ledger = valid_campaign(aesthetic_revisions=0)
     case = evidence.cases[0]
     _append_attempt(
         ledger,
         case,
         status="SUCCESS",
-        revision_id="revision-orphan",
-        parent_revision_id="revision-missing",
+        revision_id="attempt-only-child",
+        parent_revision_id="attempt-only-root",
     )
     changed = _replace_case(
         evidence,
@@ -284,10 +350,156 @@ def test_release_gate_rejects_non_root_revision_with_missing_parent(valid_campai
         attempts=_references(ledger, case.run_id, case.candidate_id),
     )
 
-    result = evaluate_release_gate(quality, manifest, changed, attempt_ledger=ledger)
+    result = evaluate_release_gate(
+        quality, manifest, changed, attempt_ledger=ledger
+    )
+
+    assert result.gate_passed is True
+    assert result.metrics.max_aesthetic_revisions == 0
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
+def test_real_graph_third_aesthetic_revision_reaches_ledger_and_fails_gate(
+    monkeypatch, tmp_path, valid_campaign
+):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    import src.nodes as shared_nodes
+    from src.graph_v4 import create_graph_v4
+    from src.nodes.v4 import critic as v4critic
+    from src.visual_ai.gateway import ProviderConfig, VisualLLMGateway
+    from tests.integration.v4_harness import HarnessStopped, V4Harness
+
+    manifest, evidence, quality, ledger = valid_campaign(aesthetic_revisions=0)
+    case = evidence.cases[0]
+    # Keep lazy imports for unrelated content/memory nodes outside this visual
+    # boundary test; V4Harness replaces every one before the graph executes.
+    for node_name in (
+        "domain_router_node",
+        "domain_confirmation_node",
+        "retrieve_memory_node",
+        "topic_signal_collector_node",
+        "creative_brief_builder_node",
+        "topic_ideator_node",
+        "topic_diversity_filter_node",
+        "angle_strategist_node",
+        "novelty_guard_node",
+        "virality_scorer_node",
+        "evidence_brief_node",
+        "outline_architect_node",
+        "draft_writer_node",
+        "title_lab_node",
+        "title_ranker_node",
+        "hashtag_node",
+        "assembler_node",
+        "r1_reflector_node",
+        "r2_compliance_node",
+        "decision_engine_node",
+        "content_writer_node",
+    ):
+        monkeypatch.setitem(shared_nodes.__dict__, node_name, lambda *_args, **_kwargs: {})
+    harness = V4Harness(monkeypatch, tmp_path / "graph", thread_id=case.run_id)
+    harness._install_stubs(critic_passes=False)
+    failed_critic = v4critic.aesthetic_critic_node
+    critic_calls = 0
+
+    def three_distinct_failures_then_stop(state, **kwargs):
+        nonlocal critic_calls
+        critic_calls += 1
+        if critic_calls > 3:
+            raise HarnessStopped("three durable revision events recorded")
+        result = failed_critic(state, **kwargs)
+        failures = result["normalized_failures_v4"]
+        return {
+            **result,
+            "normalized_failures_v4": (failures[critic_calls - 1],),
+        }
+
+    monkeypatch.setattr(
+        v4critic, "aesthetic_critic_node", three_distinct_failures_then_stop
+    )
+    gateway = VisualLLMGateway(
+        worker=object(),
+        ledger=ledger,
+        provider_config=ProviderConfig(provider="fake", model="fake", api_key=""),
+    )
+    graph = create_graph_v4(
+        checkpointer=InMemorySaver(), gateway=gateway
+    )
+    initial = {
+        **harness.initial_state("shadow"),
+        "run_id": case.run_id,
+        "candidate_id": case.candidate_id,
+    }
+
+    with pytest.raises(HarnessStopped, match="three durable"):
+        graph.invoke(initial, harness.config())
+
+    events = ledger.revision_events(case.run_id, case.candidate_id)
+    assert [event.target_layer for event in events] == [
+        "AESTHETIC",
+        "AESTHETIC",
+        "AESTHETIC",
+    ]
+    result = evaluate_release_gate(
+        quality, manifest, evidence, attempt_ledger=ledger
+    )
+    assert result.gate_passed is False
+    assert result.metrics.max_aesthetic_revisions == 3
+    assert any("aesthetic revisions" in reason for reason in result.reasons)
+
+
+def test_release_gate_rejects_durable_revision_event_with_missing_parent(valid_campaign):
+    manifest, evidence, quality, ledger = valid_campaign()
+    case = evidence.cases[0]
+    base = _revision_event(
+        case.case_id, 3, candidate_id=case.candidate_id
+    )
+    orphan = RevisionEventV4.create(
+        candidate_id=base.candidate_id,
+        revision_id=base.revision_id,
+        prior_revision_id="revision-missing",
+        fingerprints=base.fingerprints,
+        target_layer=base.target_layer,
+        affected_pages=base.affected_pages,
+        operation=base.operation,
+        page_brief_set_sha256=base.page_brief_set_sha256,
+        carousel_design_plan_sha256=base.carousel_design_plan_sha256,
+        approved_grammar_alternatives=base.approved_grammar_alternatives,
+    )
+    ledger.connection.execute(
+        "INSERT INTO visual_revision_events "
+        "(run_id, candidate_id, revision_id, prior_revision_id, target_layer, "
+        "canonical_sha256, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            case.run_id,
+            orphan.candidate_id,
+            orphan.revision_id,
+            orphan.prior_revision_id,
+            orphan.target_layer,
+            orphan.canonical_sha256,
+            canonical_json(orphan.model_dump(mode="json")),
+        ),
+    )
+
+    result = evaluate_release_gate(quality, manifest, evidence, attempt_ledger=ledger)
 
     assert result.gate_passed is False
-    assert any("unknown parent" in reason for reason in result.reasons)
+    assert any("parent lineage" in reason for reason in result.reasons)
+
+
+def test_release_gate_distinguishes_missing_revision_evidence_from_empty_history(
+    valid_campaign,
+):
+    manifest, evidence, quality, ledger = valid_campaign(aesthetic_revisions=0)
+    ledger.connection.execute("DROP TABLE visual_revision_events")
+
+    result = evaluate_release_gate(
+        quality, manifest, evidence, attempt_ledger=ledger
+    )
+
+    assert result.gate_passed is False
+    assert any("revision evidence" in reason for reason in result.reasons)
 
 
 def test_release_gate_rejects_tampered_decision_hash(valid_campaign):

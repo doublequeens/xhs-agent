@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,7 @@ from src.schemas.v4.runtime import (
     AttemptStarted,
     canonical_json,
 )
+from src.schemas.v4.revision import FailureFingerprintV4, RevisionEventV4
 from src.run_registry import RunRegistry
 from src.visual_runtime.attempt_ledger import AttemptLedger, AttemptLedgerError
 
@@ -138,6 +140,133 @@ def create_legacy_ledger(
     ).fetchall()
     connection.close()
     return snapshot
+
+
+def make_revision_event(
+    ordinal: int,
+    *,
+    target_layer: str = "AESTHETIC",
+    prior_revision_id: str | None = None,
+) -> RevisionEventV4:
+    fingerprint = FailureFingerprintV4.create(
+        node="V4_VISUAL_CRITIC" if target_layer == "AESTHETIC" else "V4_RENDER_QA",
+        page_id=f"page-{ordinal}",
+        failure_code=(
+            "AESTHETIC_REVIEW_FAILED"
+            if target_layer == "AESTHETIC"
+            else "RENDER_OVERFLOW"
+        ),
+        affected_fragment_ids=(),
+        geometry_region=None,
+    )
+    return RevisionEventV4.create(
+        candidate_id="candidate-1",
+        revision_id=f"repair-{ordinal}",
+        prior_revision_id=prior_revision_id,
+        fingerprint=fingerprint,
+        target_layer=target_layer,
+        affected_pages=(fingerprint.page_id,),
+        operation="REVIEW_AESTHETIC" if target_layer == "AESTHETIC" else "RERENDER",
+    )
+
+
+def test_campaign_binding_survives_same_store_reopen_and_rejects_a_copied_store(
+    tmp_path: Path,
+):
+    database = tmp_path / "agent_runs.sqlite"
+    ledger = AttemptLedger(database)
+    binding = ledger.bind_campaign("campaign-1", "a" * 64)
+    ledger.close()
+
+    reopened = AttemptLedger(database)
+    assert reopened.require_campaign_binding("campaign-1", "a" * 64) == binding
+    reopened.close()
+
+    copied = tmp_path / "copied.sqlite"
+    shutil.copy2(database, copied)
+    copied_ledger = AttemptLedger(copied)
+    try:
+        with pytest.raises(AttemptLedgerError, match="store identity"):
+            copied_ledger.require_campaign_binding("campaign-1", "a" * 64)
+    finally:
+        copied_ledger.close()
+
+
+def test_campaign_binding_rejects_stale_file_replacement_at_bound_path(tmp_path: Path):
+    database = tmp_path / "agent_runs.sqlite"
+    stale = tmp_path / "stale.sqlite"
+    ledger = AttemptLedger(database)
+    ledger.bind_campaign("campaign-1", "a" * 64)
+    ledger.close()
+    shutil.copy2(database, stale)
+
+    # Replacing the path installs the stale copy's different local file
+    # identity even though its campaign token and canonical path were copied.
+    os.replace(stale, database)
+    replaced = AttemptLedger(database)
+    try:
+        with pytest.raises(AttemptLedgerError, match="store identity"):
+            replaced.require_campaign_binding("campaign-1", "a" * 64)
+    finally:
+        replaced.close()
+
+
+def test_revision_event_recording_is_idempotent_but_rejects_divergent_replay(
+    tmp_path: Path,
+):
+    ledger = AttemptLedger(tmp_path / "agent_runs.sqlite")
+    first = make_revision_event(1)
+    try:
+        persisted = ledger.record_revision_event("run-1", first)
+        replayed = ledger.record_revision_event("run-1", first)
+        divergent = make_revision_event(1, target_layer="RENDER")
+
+        assert replayed == persisted
+        assert ledger.revision_events("run-1", "candidate-1") == (first,)
+        with pytest.raises(AttemptLedgerError, match="divergent"):
+            ledger.record_revision_event("run-1", divergent)
+    finally:
+        ledger.close()
+
+
+def test_revision_events_require_complete_parent_linked_history(tmp_path: Path):
+    ledger = AttemptLedger(tmp_path / "agent_runs.sqlite")
+    try:
+        ledger.record_revision_event("run-1", make_revision_event(1))
+        with pytest.raises(AttemptLedgerError, match="parent"):
+            ledger.record_revision_event(
+                "run-1", make_revision_event(2, prior_revision_id="wrong-parent")
+            )
+        assert ledger.revision_events("run-1", "candidate-1") == (
+            make_revision_event(1),
+        )
+    finally:
+        ledger.close()
+
+
+def test_revision_event_sequence_is_database_assigned(tmp_path: Path):
+    ledger = AttemptLedger(tmp_path / "agent_runs.sqlite")
+    event = make_revision_event(1)
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="database-assigned"):
+            ledger.connection.execute(
+                "INSERT INTO visual_revision_events "
+                "(sequence, run_id, candidate_id, revision_id, prior_revision_id, "
+                "target_layer, canonical_sha256, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    100,
+                    "run-1",
+                    event.candidate_id,
+                    event.revision_id,
+                    event.prior_revision_id,
+                    event.target_layer,
+                    event.canonical_sha256,
+                    canonical_json(event.model_dump(mode="json")),
+                ),
+            )
+    finally:
+        ledger.close()
 
 
 def test_attempt_events_are_append_only(tmp_path: Path):

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ import pytest
 
 from src.evaluation.v4_campaign import load_campaign_manifest
 from src.run_registry import RunRegistry
+from src.visual_runtime.attempt_ledger import AttemptLedger
 
 
 QUALITY_MANIFEST = (
@@ -164,6 +167,194 @@ def test_existing_reopens_campaign_state_without_credentials_or_live_gateway(mon
     assert reopened.graph_driver is None
     assert reopened.attempt_ledger is not None
     reopened.close()
+
+
+def test_same_store_runner_reopens_and_resumes_existing_campaign(
+    valid_manifest, tmp_path
+):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    state_root = tmp_path / "campaign"
+    registry_path = tmp_path / "runs.sqlite"
+    writer = CampaignRunner(
+        valid_manifest,
+        registry=RunRegistry(registry_path),
+        graph_driver=FakeCampaignGraphDriver(waiting=True),
+        output_root=state_root,
+    )
+    writer.start_pending_cases()
+    writer.close()
+
+    class ResumeDriver:
+        def resume(self, _run, _intent, *, candidate_id):
+            return {
+                "status": "COMPLETED",
+                "values": {"candidate_id": candidate_id},
+            }
+
+    reopened = CampaignRunner(
+        valid_manifest,
+        registry=RunRegistry(registry_path),
+        graph_driver=ResumeDriver(),
+        output_root=state_root,
+    )
+    try:
+        progress = reopened.resume_case("case-01", {"action": "APPROVE"})
+        assert progress.completed == 1
+        assert progress.waiting_human == 9
+    finally:
+        reopened.close()
+
+
+def test_injected_runner_rejects_registry_and_ledger_from_different_stores(
+    valid_manifest, tmp_path
+):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    ledger = AttemptLedger(tmp_path / "unrelated.sqlite")
+    try:
+        with pytest.raises(ValueError, match="same SQLite store"):
+            CampaignRunner(
+                valid_manifest,
+                registry=registry,
+                graph_driver=FakeCampaignGraphDriver(waiting=True),
+                output_root=tmp_path / "campaign",
+                attempt_ledger=ledger,
+            )
+    finally:
+        ledger.close()
+        registry.close()
+
+
+def test_existing_output_with_unbound_store_fails_without_manufacturing_binding(
+    valid_manifest, tmp_path
+):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    state_root = tmp_path / "campaign"
+    writer = CampaignRunner(
+        valid_manifest,
+        registry=RunRegistry(tmp_path / "execution.sqlite"),
+        graph_driver=FakeCampaignGraphDriver(waiting=True),
+        output_root=state_root,
+    )
+    writer.start_pending_cases()
+    root_before = (state_root / "campaign-binding.json").read_bytes()
+    writer.close()
+
+    wrong_registry = RunRegistry(tmp_path / "wrong.sqlite")
+    wrong_ledger = AttemptLedger(tmp_path / "wrong.sqlite")
+    wrong = CampaignRunner(
+        valid_manifest,
+        registry=wrong_registry,
+        graph_driver=FakeCampaignGraphDriver(waiting=True),
+        output_root=state_root,
+        attempt_ledger=wrong_ledger,
+    )
+    try:
+        with pytest.raises(ValueError, match="binding evidence is missing"):
+            wrong.start_pending_cases()
+        assert (
+            wrong_ledger.connection.execute(
+                "SELECT COUNT(*) FROM visual_campaign_bindings"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (state_root / "campaign-binding.json").read_bytes() == root_before
+    finally:
+        wrong.close()
+
+
+def test_existing_rejects_copied_registry_before_mutating_it(
+    valid_manifest, tmp_path
+):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    state_root = tmp_path / "campaign"
+    registry_path = tmp_path / "runs.sqlite"
+    writer = CampaignRunner(
+        valid_manifest,
+        registry=RunRegistry(registry_path),
+        graph_driver=FakeCampaignGraphDriver(waiting=True),
+        output_root=state_root,
+    )
+    writer.start_pending_cases()
+    binding = writer.attempt_ledger.require_campaign_binding(
+        valid_manifest.campaign_id, valid_manifest.canonical_sha256
+    )
+    assert json.loads((state_root / "campaign-binding.json").read_text()) == (
+        binding.to_json_dict()
+    )
+    writer.close()
+
+    copied_path = tmp_path / "copied.sqlite"
+    shutil.copy2(registry_path, copied_path)
+    before = copied_path.read_bytes()
+    with pytest.raises(ValueError, match="store identity"):
+        CampaignRunner.existing(
+            valid_manifest,
+            output_root=state_root,
+            registry_path=copied_path,
+        )
+    assert copied_path.read_bytes() == before
+
+
+def test_existing_rejects_stale_registry_replacement_at_bound_path(
+    valid_manifest, tmp_path
+):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    state_root = tmp_path / "campaign"
+    registry_path = tmp_path / "runs.sqlite"
+    writer = CampaignRunner(
+        valid_manifest,
+        registry=RunRegistry(registry_path),
+        graph_driver=FakeCampaignGraphDriver(waiting=True),
+        output_root=state_root,
+    )
+    writer.start_pending_cases()
+    writer.close()
+    stale_path = tmp_path / "stale.sqlite"
+    shutil.copy2(registry_path, stale_path)
+    os.replace(stale_path, registry_path)
+
+    with pytest.raises(ValueError, match="store identity"):
+        CampaignRunner.existing(
+            valid_manifest,
+            output_root=state_root,
+            registry_path=registry_path,
+        )
+
+
+def test_existing_rejects_unrelated_campaign_registry_row(valid_manifest, tmp_path):
+    from src.evaluation.v4_campaign_runner import CampaignRunner
+
+    state_root = tmp_path / "campaign"
+    registry_path = tmp_path / "runs.sqlite"
+    writer = CampaignRunner(
+        valid_manifest,
+        registry=RunRegistry(registry_path),
+        graph_driver=FakeCampaignGraphDriver(waiting=True),
+        output_root=state_root,
+    )
+    writer.start_pending_cases()
+    writer.close()
+    registry = RunRegistry(registry_path)
+    registry.create_run(
+        f"g4-{valid_manifest.campaign_id}-unrelated",
+        "unrelated",
+        workflow_version="llm_scene_v4",
+        run_mode="shadow",
+    )
+    registry.close()
+
+    with pytest.raises(ValueError, match="exactly match"):
+        CampaignRunner.existing(
+            valid_manifest,
+            output_root=state_root,
+            registry_path=registry_path,
+        )
 
 
 def test_existing_refuses_to_fabricate_missing_campaign_state(valid_manifest, tmp_path):
@@ -333,12 +524,22 @@ def _terminal_runner(valid_manifest, tmp_path):
     from src.evaluation.v4_campaign_runner import CampaignRunner, _CaseRecord
     from src.visual_runtime.attempt_ledger import AttemptLedger
 
-    registry = RunRegistry(tmp_path / "runs.sqlite")
-    ledger = AttemptLedger(tmp_path / "attempts.sqlite")
+    database = tmp_path / "runs.sqlite"
+    registry = RunRegistry(database)
+    ledger = AttemptLedger(database)
     runner = CampaignRunner(valid_manifest, registry=registry, graph_driver=object(), output_root=tmp_path / "campaign", attempt_ledger=ledger)
-    runner.case_store.bind(valid_manifest)
+    runner._ensure_campaign_binding()
     for case in valid_manifest.cases:
         run_id = runner.thread_id(case)
+        registry.create_run(
+            run_id,
+            case.case_id,
+            workflow_version="llm_scene_v4",
+            run_mode="shadow",
+            execution_state="COMPLETED",
+            domain=case.domain,
+            subdomain=case.subdomain,
+        )
         bundle = _write_shadow_bundle(tmp_path / "shadows" / case.case_id, run_id=run_id, candidate_id="candidate-1", source_run_id=case.case_id)
         runner.case_store.append(_CaseRecord(case.case_id, run_id, "candidate-1", "COMPLETED", str(bundle)))
     return runner, ledger
@@ -389,7 +590,6 @@ def test_runner_rejects_visible_copy_edit_before_resuming_graph(valid_manifest, 
     run = registry.create_run(
         runner.thread_id(case), workflow_version="llm_scene_v4", run_mode="shadow", execution_state="WAITING_HUMAN"
     )
-    runner.case_store.bind(valid_manifest)
     runner.case_store.append(_CaseRecord(case.case_id, run.thread_id, "candidate-1", "WAITING_HUMAN"))
 
     with pytest.raises(ValueError, match="campaign review action"):
@@ -425,7 +625,9 @@ def test_runner_real_sqlite_driver_waits_then_terminates_as_shadow(monkeypatch, 
     from tests.integration.v4_harness import V4Harness
 
     thread_id = f"g4-{valid_manifest.campaign_id}-case-01"
-    harness = V4Harness(monkeypatch, tmp_path, thread_id=thread_id)
+    harness = V4Harness(
+        monkeypatch, tmp_path, thread_id=thread_id, candidate_id="candidate-1"
+    )
     harness._install_stubs(critic_passes=True)
     connection = sqlite3.connect(tmp_path / "checkpoints.sqlite", check_same_thread=False)
     saver = SqliteSaver(connection, serde=checkpoint_serializer())
@@ -440,6 +642,7 @@ def test_runner_real_sqlite_driver_waits_then_terminates_as_shadow(monkeypatch, 
             "run_id": thread_id,
             "workflow_version": "llm_scene_v4",
             "source_run_id": case.case_id,
+            "candidate_id": "candidate-1",
         },
     )
 

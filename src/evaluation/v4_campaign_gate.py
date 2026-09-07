@@ -13,11 +13,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, Stric
 
 from src.schemas.v4.runtime import (
     ATTEMPT_TERMINAL_STATUSES,
-    AttemptProjection,
     AttemptStarted,
     canonical_json,
 )
-from src.visual_runtime.attempt_ledger import AttemptLedger
+from src.visual_runtime.attempt_ledger import AttemptLedger, AttemptLedgerError
 
 from .v4_campaign import (
     CampaignEvidenceV4,
@@ -93,47 +92,6 @@ def _projection_sha256(attempt_ledger: AttemptLedger, attempt_id: str) -> str:
     ).hexdigest()
 
 
-def _revision_count(
-    projections: list[AttemptProjection], case_id: str
-) -> tuple[int, tuple[str, ...]]:
-    """Validate one candidate's revision lineage and count non-root revisions."""
-
-    parents: dict[str, str | None] = {}
-    failures: list[str] = []
-    for projection in projections:
-        existing_parent = parents.setdefault(
-            projection.revision_id, projection.parent_revision_id
-        )
-        if existing_parent != projection.parent_revision_id:
-            failures.append(
-                f"case {case_id} revision {projection.revision_id} has conflicting parents"
-            )
-    roots = [revision_id for revision_id, parent in parents.items() if parent is None]
-    if len(roots) != 1:
-        failures.append(
-            f"case {case_id} revision lineage requires exactly one root; found {len(roots)}"
-        )
-    for revision_id, parent in parents.items():
-        if parent is not None and parent not in parents:
-            failures.append(
-                f"case {case_id} revision {revision_id} references unknown parent {parent}"
-            )
-        if parent == revision_id:
-            failures.append(f"case {case_id} revision {revision_id} is self-parented")
-    for revision_id in parents:
-        visited: set[str] = set()
-        current = revision_id
-        while current in parents and current not in visited:
-            visited.add(current)
-            parent = parents[current]
-            if parent is None:
-                break
-            current = parent
-        else:
-            failures.append(f"case {case_id} revision lineage contains a cycle at {current}")
-    return max(len(parents) - 1, 0), tuple(failures)
-
-
 def derive_campaign_metrics(
     manifest: CampaignManifestV4,
     evidence: CampaignEvidenceV4,
@@ -143,6 +101,13 @@ def derive_campaign_metrics(
     """Revalidate evidence and derive all request metrics from durable ledger events."""
 
     evidence.validate_integrity(manifest)
+    binding_failure: str | None = None
+    try:
+        attempt_ledger.require_campaign_binding(
+            manifest.campaign_id, manifest.canonical_sha256
+        )
+    except AttemptLedgerError as error:
+        binding_failure = f"campaign AttemptLedger binding is invalid: {error}"
     started_by_identity: dict[tuple[str, str], list[AttemptStarted]] = {}
     for event in attempt_ledger.events():
         if isinstance(event, AttemptStarted):
@@ -155,6 +120,8 @@ def derive_campaign_metrics(
     better_or_equal_count = 0
     critical_regressions: list[str] = []
     integrity_failures: list[str] = []
+    if binding_failure is not None:
+        integrity_failures.append(binding_failure)
     maximum_attempts = 0
     maximum_request_ms = 0
     maximum_revisions = 0
@@ -221,9 +188,19 @@ def derive_campaign_metrics(
                 math.ceil(max(projection.latency_ms or 0, wall_elapsed_ms)),
             )
 
-        revision_count, revision_failures = _revision_count(projections, case.case_id)
-        maximum_revisions = max(maximum_revisions, revision_count)
-        integrity_failures.extend(revision_failures)
+        try:
+            revision_events = attempt_ledger.revision_events(
+                case.run_id, case.candidate_id
+            )
+        except AttemptLedgerError as error:
+            integrity_failures.append(
+                f"case {case.case_id} revision evidence is invalid: {error}"
+            )
+        else:
+            maximum_revisions = max(
+                maximum_revisions,
+                sum(event.target_layer == "AESTHETIC" for event in revision_events),
+            )
 
         critical_regressions.extend(case.critical_regression_page_keys)
         if case.decision is None:

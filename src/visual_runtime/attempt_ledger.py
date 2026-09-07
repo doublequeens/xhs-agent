@@ -32,6 +32,7 @@ from src.schemas.v4.runtime import (
     AttemptStarted,
     canonical_json,
 )
+from src.schemas.v4.revision import RevisionEventV4
 
 
 Event: TypeAlias = AttemptStarted | AttemptFinished | AttemptReconciled
@@ -79,6 +80,32 @@ class ReusableResult:
         """Alias for consumers that call the verified bytes ``data``."""
 
         return self.content
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignLedgerBinding:
+    """Exact campaign-to-local-SQLite identity persisted in the shared store."""
+
+    campaign_id: str
+    campaign_manifest_sha256: str
+    binding_token: str
+    canonical_path: str
+    store_device: int
+    store_inode: int
+    revision_evidence_version: int
+    canonical_sha256: str
+
+    def to_json_dict(self) -> dict[str, str | int]:
+        return {
+            "campaign_id": self.campaign_id,
+            "campaign_manifest_sha256": self.campaign_manifest_sha256,
+            "binding_token": self.binding_token,
+            "canonical_path": self.canonical_path,
+            "store_device": self.store_device,
+            "store_inode": self.store_inode,
+            "revision_evidence_version": self.revision_evidence_version,
+            "canonical_sha256": self.canonical_sha256,
+        }
 
 
 def _utc_now() -> datetime:
@@ -405,6 +432,22 @@ class AttemptLedger:
         connection = self._require_connection()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            campaign_binding_exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'visual_campaign_bindings'"
+            ).fetchone() is not None
+            revision_events_exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'visual_revision_events'"
+            ).fetchone() is not None
+            if campaign_binding_exists and not revision_events_exists:
+                binding_count = connection.execute(
+                    "SELECT COUNT(*) FROM visual_campaign_bindings"
+                ).fetchone()[0]
+                if binding_count:
+                    raise AttemptLedgerError(
+                        "bound campaign ledger is missing required revision evidence"
+                    )
             table_info = self._table_info(connection)
             if not table_info:
                 connection.execute(
@@ -425,6 +468,81 @@ class AttemptLedger:
             elif not self._schema_is_hardened(connection, table_info):
                 self._migrate_legacy_table(connection, table_info)
 
+            revision_columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(visual_revision_events)"
+                )
+            }
+            expected_revision_columns = {
+                "sequence",
+                "run_id",
+                "candidate_id",
+                "revision_id",
+                "prior_revision_id",
+                "target_layer",
+                "canonical_sha256",
+                "payload_json",
+            }
+            if revision_columns and revision_columns != expected_revision_columns:
+                raise AttemptLedgerError(
+                    "unsupported visual_revision_events schema; refusing migration"
+                )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS visual_revision_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK (sequence > 0),
+                    run_id TEXT NOT NULL,
+                    candidate_id TEXT NOT NULL,
+                    revision_id TEXT NOT NULL,
+                    prior_revision_id TEXT,
+                    target_layer TEXT NOT NULL,
+                    canonical_sha256 TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    UNIQUE (run_id, candidate_id, revision_id)
+                )
+                """
+            )
+
+            binding_columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(visual_campaign_bindings)"
+                )
+            }
+            expected_binding_columns = {
+                "sequence",
+                "campaign_id",
+                "campaign_manifest_sha256",
+                "binding_token",
+                "canonical_path",
+                "store_device",
+                "store_inode",
+                "revision_evidence_version",
+                "canonical_sha256",
+            }
+            if binding_columns and binding_columns != expected_binding_columns:
+                raise AttemptLedgerError(
+                    "unsupported visual_campaign_bindings schema; refusing migration"
+                )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS visual_campaign_bindings (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT CHECK (sequence > 0),
+                    campaign_id TEXT NOT NULL UNIQUE,
+                    campaign_manifest_sha256 TEXT NOT NULL,
+                    binding_token TEXT NOT NULL UNIQUE,
+                    canonical_path TEXT NOT NULL,
+                    store_device INTEGER NOT NULL,
+                    store_inode INTEGER NOT NULL,
+                    revision_evidence_version INTEGER NOT NULL CHECK (
+                        revision_evidence_version = 1
+                    ),
+                    canonical_sha256 TEXT NOT NULL
+                )
+                """
+            )
+
             schema_statements = (
                 """
                 CREATE INDEX IF NOT EXISTS idx_visual_attempt_events_attempt
@@ -441,6 +559,10 @@ class AttemptLedger:
                 """
                 CREATE INDEX IF NOT EXISTS idx_visual_attempt_events_fingerprint
                     ON visual_attempt_events(event_kind, request_fingerprint, sequence, attempt_id)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_visual_revision_events_identity
+                    ON visual_revision_events(run_id, candidate_id, sequence)
                 """,
                 """
                 CREATE TRIGGER IF NOT EXISTS visual_attempt_events_no_update
@@ -530,6 +652,48 @@ class AttemptLedger:
                     SELECT RAISE(ABORT, 'terminal identity does not match start');
                 END
                 """,
+                """
+                CREATE TRIGGER IF NOT EXISTS visual_revision_events_no_update
+                BEFORE UPDATE ON visual_revision_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'visual revision events are append-only');
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS visual_revision_events_no_delete
+                BEFORE DELETE ON visual_revision_events
+                BEGIN
+                    SELECT RAISE(ABORT, 'visual revision events are append-only');
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS visual_revision_events_identity
+                BEFORE INSERT ON visual_revision_events
+                WHEN NOT (
+                    NEW.candidate_id IS json_extract(NEW.payload_json, '$.candidate_id')
+                    AND NEW.revision_id IS json_extract(NEW.payload_json, '$.revision_id')
+                    AND NEW.prior_revision_id IS json_extract(NEW.payload_json, '$.prior_revision_id')
+                    AND NEW.target_layer IS json_extract(NEW.payload_json, '$.target_layer')
+                    AND NEW.canonical_sha256 IS json_extract(NEW.payload_json, '$.canonical_sha256')
+                )
+                BEGIN
+                    SELECT RAISE(ABORT, 'revision event identity does not match payload');
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS visual_campaign_bindings_no_update
+                BEFORE UPDATE ON visual_campaign_bindings
+                BEGIN
+                    SELECT RAISE(ABORT, 'visual campaign bindings are append-only');
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS visual_campaign_bindings_no_delete
+                BEFORE DELETE ON visual_campaign_bindings
+                BEGIN
+                    SELECT RAISE(ABORT, 'visual campaign bindings are append-only');
+                END
+                """,
             )
             for statement in schema_statements:
                 connection.execute(statement)
@@ -543,6 +707,19 @@ class AttemptLedger:
                 """
                 CREATE TRIGGER visual_attempt_events_no_explicit_sequence
                 BEFORE INSERT ON visual_attempt_events
+                WHEN NEW.sequence >= 0
+                BEGIN
+                    SELECT RAISE(ABORT, 'sequence is database-assigned');
+                END
+                """
+            )
+            connection.execute(
+                "DROP TRIGGER IF EXISTS visual_revision_events_no_explicit_sequence"
+            )
+            connection.execute(
+                """
+                CREATE TRIGGER visual_revision_events_no_explicit_sequence
+                BEFORE INSERT ON visual_revision_events
                 WHEN NEW.sequence >= 0
                 BEGIN
                     SELECT RAISE(ABORT, 'sequence is database-assigned');
@@ -563,6 +740,286 @@ class AttemptLedger:
             if cleanup_error is not None:
                 error.add_note(f"schema rollback failed: {cleanup_error}")
             raise error from exc
+
+    def _store_identity(self) -> tuple[str, int, int]:
+        try:
+            canonical_path = self.path.resolve(strict=True)
+            info = canonical_path.stat()
+        except (OSError, RuntimeError) as exc:
+            raise AttemptLedgerError(
+                f"could not resolve ledger store identity for {self.path}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise AttemptLedgerError("ledger store identity requires a regular file")
+        return str(canonical_path), int(info.st_dev), int(info.st_ino)
+
+    @staticmethod
+    def _binding_sha256(payload: dict[str, str | int]) -> str:
+        return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _binding_from_row(
+        cls,
+        row: sqlite3.Row | tuple[Any, ...],
+        *,
+        actual_identity: tuple[str, int, int],
+        campaign_id: str,
+        campaign_manifest_sha256: str,
+    ) -> CampaignLedgerBinding:
+        values = {
+            "campaign_id": row[0],
+            "campaign_manifest_sha256": row[1],
+            "binding_token": row[2],
+            "canonical_path": row[3],
+            "store_device": row[4],
+            "store_inode": row[5],
+            "revision_evidence_version": row[6],
+        }
+        if (
+            values["campaign_id"] != campaign_id
+            or values["campaign_manifest_sha256"] != campaign_manifest_sha256
+        ):
+            raise AttemptLedgerError("campaign ledger binding does not match manifest")
+        if (
+            not isinstance(values["binding_token"], str)
+            or not values["binding_token"]
+            or not _SHA256_RE.fullmatch(str(values["campaign_manifest_sha256"]))
+            or values["revision_evidence_version"] != 1
+        ):
+            raise AttemptLedgerError("campaign ledger binding is invalid")
+        bound_identity = (
+            values["canonical_path"],
+            values["store_device"],
+            values["store_inode"],
+        )
+        if bound_identity != actual_identity:
+            raise AttemptLedgerError("campaign ledger store identity does not match local file")
+        expected_sha256 = cls._binding_sha256(values)
+        if row[7] != expected_sha256:
+            raise AttemptLedgerError("campaign ledger binding canonical sha256 mismatch")
+        return CampaignLedgerBinding(
+            **values,
+            canonical_sha256=expected_sha256,
+        )
+
+    @staticmethod
+    def _binding_select_sql() -> str:
+        return (
+            "SELECT campaign_id, campaign_manifest_sha256, binding_token, "
+            "canonical_path, store_device, store_inode, revision_evidence_version, "
+            "canonical_sha256 FROM visual_campaign_bindings WHERE campaign_id = ?"
+        )
+
+    def bind_campaign(
+        self, campaign_id: str, campaign_manifest_sha256: str
+    ) -> CampaignLedgerBinding:
+        """Create once, then validate, one campaign's exact local store binding."""
+
+        if not campaign_id or not _SHA256_RE.fullmatch(campaign_manifest_sha256):
+            raise AttemptLedgerError("campaign binding identity is invalid")
+        actual_identity = self._store_identity()
+        connection = self._require_connection()
+        try:
+            with self._write_transaction():
+                row = connection.execute(
+                    self._binding_select_sql(), (campaign_id,)
+                ).fetchone()
+                if row is None:
+                    values: dict[str, str | int] = {
+                        "campaign_id": campaign_id,
+                        "campaign_manifest_sha256": campaign_manifest_sha256,
+                        "binding_token": uuid4().hex,
+                        "canonical_path": actual_identity[0],
+                        "store_device": actual_identity[1],
+                        "store_inode": actual_identity[2],
+                        "revision_evidence_version": 1,
+                    }
+                    canonical_sha256 = self._binding_sha256(values)
+                    connection.execute(
+                        "INSERT INTO visual_campaign_bindings "
+                        "(campaign_id, campaign_manifest_sha256, binding_token, "
+                        "canonical_path, store_device, store_inode, "
+                        "revision_evidence_version, canonical_sha256) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (*values.values(), canonical_sha256),
+                    )
+                    row = connection.execute(
+                        self._binding_select_sql(), (campaign_id,)
+                    ).fetchone()
+                assert row is not None
+                return self._binding_from_row(
+                    row,
+                    actual_identity=actual_identity,
+                    campaign_id=campaign_id,
+                    campaign_manifest_sha256=campaign_manifest_sha256,
+                )
+        except AttemptLedgerError:
+            raise
+        except sqlite3.Error as exc:
+            raise AttemptLedgerError(f"could not bind campaign ledger: {exc}") from exc
+
+    def require_campaign_binding(
+        self, campaign_id: str, campaign_manifest_sha256: str
+    ) -> CampaignLedgerBinding:
+        """Read and validate an existing binding without manufacturing one."""
+
+        try:
+            row = self._require_connection().execute(
+                self._binding_select_sql(), (campaign_id,)
+            ).fetchone()
+        except sqlite3.Error as exc:
+            raise AttemptLedgerError("campaign ledger binding evidence is missing") from exc
+        if row is None:
+            raise AttemptLedgerError("campaign ledger binding evidence is missing")
+        return self._binding_from_row(
+            row,
+            actual_identity=self._store_identity(),
+            campaign_id=campaign_id,
+            campaign_manifest_sha256=campaign_manifest_sha256,
+        )
+
+    @classmethod
+    def inspect_campaign_binding(
+        cls, path: str | Path, campaign_id: str, campaign_manifest_sha256: str
+    ) -> CampaignLedgerBinding:
+        """Read-only preflight used before reopening a caller-selected store."""
+
+        database = Path(path).resolve(strict=True)
+        info = database.stat()
+        actual_identity = (str(database), int(info.st_dev), int(info.st_ino))
+        try:
+            connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+            try:
+                row = connection.execute(
+                    cls._binding_select_sql(), (campaign_id,)
+                ).fetchone()
+                revision_table = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'visual_revision_events'"
+                ).fetchone()
+            finally:
+                connection.close()
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            raise AttemptLedgerError("campaign ledger binding evidence is missing") from exc
+        if row is None or revision_table is None:
+            raise AttemptLedgerError("campaign ledger binding evidence is missing")
+        return cls._binding_from_row(
+            row,
+            actual_identity=actual_identity,
+            campaign_id=campaign_id,
+            campaign_manifest_sha256=campaign_manifest_sha256,
+        )
+
+    @staticmethod
+    def _revision_payload(event: RevisionEventV4) -> str:
+        return canonical_json(event.model_dump(mode="json"))
+
+    @staticmethod
+    def _decode_revision_row(row: sqlite3.Row | tuple[Any, ...]) -> RevisionEventV4:
+        try:
+            raw_payload = row[6]
+            if not isinstance(raw_payload, str):
+                raise ValueError("payload_json must be text")
+            payload = json.loads(raw_payload)
+            if raw_payload != canonical_json(payload):
+                raise ValueError("payload is not canonical JSON")
+            event = RevisionEventV4.model_validate_json(raw_payload)
+            event.validate_contract()
+        except (json.JSONDecodeError, TypeError, ValueError, ValidationError) as exc:
+            raise AttemptLedgerError(f"invalid durable revision event: {exc}") from exc
+        identity = (
+            event.candidate_id,
+            event.revision_id,
+            event.prior_revision_id,
+            event.target_layer,
+            event.canonical_sha256,
+        )
+        if identity != tuple(row[1:6]):
+            raise AttemptLedgerError("durable revision event identity does not match payload")
+        return event
+
+    def _revision_rows(
+        self, run_id: str, candidate_id: str
+    ) -> list[sqlite3.Row]:
+        try:
+            return self._require_connection().execute(
+                "SELECT sequence, candidate_id, revision_id, prior_revision_id, "
+                "target_layer, canonical_sha256, payload_json "
+                "FROM visual_revision_events WHERE run_id = ? AND candidate_id = ? "
+                "ORDER BY sequence",
+                (run_id, candidate_id),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise AttemptLedgerError("required revision evidence is missing") from exc
+
+    def revision_events(
+        self, run_id: str, candidate_id: str
+    ) -> tuple[RevisionEventV4, ...]:
+        if not run_id or not candidate_id:
+            raise AttemptLedgerError("run_id and candidate_id are required")
+        events = tuple(
+            self._decode_revision_row(row)
+            for row in self._revision_rows(run_id, candidate_id)
+        )
+        expected_prior: str | None = None
+        for event in events:
+            if event.prior_revision_id != expected_prior:
+                raise AttemptLedgerError("revision event parent lineage is incomplete")
+            expected_prior = event.revision_id
+        return events
+
+    def record_revision_event(
+        self, run_id: str, event: RevisionEventV4
+    ) -> RevisionEventV4:
+        """Append one canonical revision event, idempotently on exact replay."""
+
+        if not run_id or type(event) is not RevisionEventV4:
+            raise AttemptLedgerError("revision event requires exact run identity and contract")
+        event.validate_contract()
+        connection = self._require_connection()
+        payload_json = self._revision_payload(event)
+        try:
+            with self._write_transaction():
+                existing = connection.execute(
+                    "SELECT sequence, candidate_id, revision_id, prior_revision_id, "
+                    "target_layer, canonical_sha256, payload_json "
+                    "FROM visual_revision_events WHERE run_id = ? "
+                    "AND candidate_id = ? AND revision_id = ?",
+                    (run_id, event.candidate_id, event.revision_id),
+                ).fetchone()
+                if existing is not None:
+                    persisted = self._decode_revision_row(existing)
+                    if persisted != event:
+                        raise AttemptLedgerError(
+                            "divergent revision event replay is forbidden"
+                        )
+                    return persisted
+                history = self.revision_events(run_id, event.candidate_id)
+                expected_prior = history[-1].revision_id if history else None
+                if event.prior_revision_id != expected_prior:
+                    raise AttemptLedgerError(
+                        "revision event parent does not match durable history"
+                    )
+                connection.execute(
+                    "INSERT INTO visual_revision_events "
+                    "(run_id, candidate_id, revision_id, prior_revision_id, "
+                    "target_layer, canonical_sha256, payload_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        run_id,
+                        event.candidate_id,
+                        event.revision_id,
+                        event.prior_revision_id,
+                        event.target_layer,
+                        event.canonical_sha256,
+                        payload_json,
+                    ),
+                )
+                return event
+        except AttemptLedgerError:
+            raise
+        except sqlite3.Error as exc:
+            raise AttemptLedgerError(f"could not append revision event: {exc}") from exc
 
     @contextmanager
     def _write_transaction(self) -> Iterator[sqlite3.Connection]:
