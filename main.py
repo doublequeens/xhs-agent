@@ -1,4 +1,5 @@
 import argparse
+import os
 import sys
 import json
 import stat
@@ -52,6 +53,27 @@ PUBLISH_EXPORT_RETRYABLE_ERROR = (
     "Publish package export failed validation; inspect the checkpoint and retry."
 )
 _LEGACY_DOMAIN_HYDRATION_WARNED = False
+
+
+def new_runs_enabled(environ: Mapping[str, str]) -> bool:
+    """Return whether creating a new v4 run is currently allowed.
+
+    The emergency stop is deliberately strict: only the documented values are
+    accepted, and an invalid value fails closed before any new-run identity or
+    registry row can be created.
+    """
+
+    value = environ.get("XHS_AGENT_DISABLE_NEW_RUNS", "0")
+    if value not in {"0", "1"}:
+        raise RunRegistryError("XHS_AGENT_DISABLE_NEW_RUNS must be 0 or 1")
+    return value == "0"
+
+
+def _require_new_runs_enabled() -> None:
+    if not new_runs_enabled(os.environ):
+        raise RunRegistryError(
+            "new v4 runs are disabled by XHS_AGENT_DISABLE_NEW_RUNS=1"
+        )
 
 
 def _create_v4_graph():
@@ -515,6 +537,7 @@ def create_new_v4_run(
 ) -> AgentRun:
     """Persist a new v4 identity before selecting or constructing its graph."""
 
+    _require_new_runs_enabled()
     return registry.create_run(
         thread_id,
         focus_keyword,
@@ -526,6 +549,7 @@ def create_new_v4_run(
 
 def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, output_fn=print):
     if args.new:
+        _require_new_runs_enabled()
         thread_id = build_thread_id(None)
         create_new_v4_run(
             registry,
@@ -552,6 +576,7 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
         return run.thread_id, False
     runs = registry.list_resumable()
     if not runs:
+        _require_new_runs_enabled()
         thread_id = build_thread_id(None)
         create_new_v4_run(
             registry,
@@ -563,6 +588,7 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
     while True:
         choice = input_fn("请选择：").strip().lower()
         if choice == "n":
+            _require_new_runs_enabled()
             thread_id = build_thread_id(None)
             create_new_v4_run(
                 registry,

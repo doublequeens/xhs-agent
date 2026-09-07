@@ -1093,6 +1093,109 @@ def test_create_new_v4_run_persists_identity_before_graph_selection(monkeypatch,
     assert run.execution_state == "RUNNING"
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, True), ("0", True), ("1", False)],
+)
+def test_new_runs_enabled_accepts_only_enabled_values(monkeypatch, value, expected):
+    main = _load_main(monkeypatch)
+    environ = {} if value is None else {"XHS_AGENT_DISABLE_NEW_RUNS": value}
+
+    assert main.new_runs_enabled(environ) is expected
+
+
+@pytest.mark.parametrize("value", ["", "true", "2", " 1", "01"])
+def test_new_runs_enabled_rejects_invalid_values_before_new_state(monkeypatch, value):
+    main = _load_main(monkeypatch)
+
+    with pytest.raises(RunRegistryError, match="XHS_AGENT_DISABLE_NEW_RUNS must be 0 or 1"):
+        main.new_runs_enabled({"XHS_AGENT_DISABLE_NEW_RUNS": value})
+
+
+def test_disable_new_runs_blocks_creation_without_registry_mutation(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry_path = tmp_path / "runs.sqlite"
+    monkeypatch.setattr(main, "RUN_REGISTRY_PATH", registry_path)
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+    monkeypatch.setattr("sys.argv", ["main.py", "--new"])
+    monkeypatch.setattr(main, "build_thread_id", lambda *_args, **_kwargs: pytest.fail("kill switch must run before thread-id generation"))
+
+    with pytest.raises(SystemExit) as stopped:
+        main.main()
+
+    assert stopped.value.code == 1
+    registry = RunRegistry(registry_path)
+    try:
+        assert registry.list_recent(20) == []
+    finally:
+        registry.close()
+
+
+def test_disable_new_runs_does_not_block_v4_resume(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    run = registry.create_run(
+        "resume-v4",
+        workflow_version="llm_scene_v4",
+        execution_state="INTERRUPTED_RETRYABLE",
+    )
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+
+    resumed = main.select_run(
+        registry,
+        main.parse_cli_args(["--resume", run.thread_id]),
+    )
+
+    assert resumed == (run.thread_id, False)
+    assert registry.get_by_thread_id(run.thread_id).execution_state == "RUNNING"
+
+
+def test_disable_new_runs_blocks_interactive_new_without_registry_mutation(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    registry.create_run("existing-v4", workflow_version="llm_scene_v4")
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+    monkeypatch.setattr(main, "build_thread_id", lambda *_args, **_kwargs: pytest.fail("kill switch must run before thread-id generation"))
+
+    with pytest.raises(RunRegistryError, match="new v4 runs are disabled"):
+        main.select_run(
+            registry,
+            main.parse_cli_args([]),
+            input_fn=lambda _prompt: "n",
+        )
+
+    assert len(registry.list_recent(20)) == 1
+
+
+def test_disable_new_runs_blocks_no_resumable_fallback_without_registry_mutation(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+    monkeypatch.setattr(main, "build_thread_id", lambda *_args, **_kwargs: pytest.fail("kill switch must run before thread-id generation"))
+
+    with pytest.raises(RunRegistryError, match="new v4 runs are disabled"):
+        main.select_run(registry, main.parse_cli_args([]))
+
+    assert registry.list_recent(20) == []
+
+
+def test_disable_new_runs_keeps_runs_listing_available(monkeypatch, tmp_path, capsys):
+    main = _load_main(monkeypatch)
+    registry_path = tmp_path / "runs.sqlite"
+    registry = RunRegistry(registry_path)
+    registry.create_run("existing-v4", "通勤防晒", workflow_version="llm_scene_v4")
+    registry.close()
+    monkeypatch.setattr(main, "RUN_REGISTRY_PATH", registry_path)
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+    monkeypatch.setattr(main, "XHSMemoryManager", lambda *_args: pytest.fail("--runs must not construct memory"))
+    monkeypatch.setattr(main, "_create_v4_graph", lambda: pytest.fail("--runs must not build graph"))
+    monkeypatch.setattr("sys.argv", ["main.py", "--runs"])
+
+    main.main()
+
+    assert "通勤防晒" in capsys.readouterr().out
+
+
 def test_removed_workflow_selectors_are_rejected(monkeypatch):
     main = _load_main(monkeypatch)
 

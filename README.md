@@ -81,9 +81,15 @@ python main.py --thread-id <thread_id>
 
 如果不传 `--new`、`--resume` 或 `--thread-id`，CLI 会在有可恢复任务时显示列表并要求选择；没有可恢复任务时会创建新任务。`--resume` 不带值也会进入同一选择流程。`--topic_num` 控制主题信号数量，默认值为 `10`；`--provider` 支持 `glm`、`gemini`、`deepseek`。
 
+新建任务只走当前生产 `llm_scene_v4`。紧急停止新建任务时设置
+`XHS_AGENT_DISABLE_NEW_RUNS=1`；它会在生成 thread ID 或写入 run registry 之前拒绝
+`--new`、交互式 `n` 和“没有可恢复任务时自动新建”三条路径。变量只能是 `0` 或 `1`，
+其他值也会 fail-closed。`--runs`、`--resume`、`--thread-id`、`--clear`、`--clear-all`
+以及 v4 review 命令不受该开关影响。
+
 ## 工作流与人工审核
 
-生产路径从 domain routing、记忆和趋势信号开始，经过选题、角度、写作、标题、R1/R2 检查到达 assembler；assembler 之后进入 `llm_scene_v3` 动态视觉链：内容原子化、视觉导演、素材解析、页面设计、Design Plan QA、通用 scene 渲染、Render QA、Visual Critic，然后进入 Human Review、Final Guard 和 `content_writer`。详细节点、修订回路和合同见：
+生产路径从 domain routing、记忆和趋势信号开始，经过选题、角度、写作、标题、R1/R2 检查到达 assembler；assembler 之后进入 `llm_scene_v4` 动态视觉链：语义建模、视觉作者化、构图与布局、Q0–Q3 硬门、通用 scene 渲染、Render QA、Visual Critic，然后进入 Human Review、Final Guard 和 `content_writer`。详细节点、修订回路和合同见：
 
 - [当前工作流](docs/architecture/workflow.md)
 - [编辑图文契约](docs/architecture/editorial-contracts.md)
@@ -93,7 +99,7 @@ Human Review 是显式中断，统一在所有硬 QA 和审美复核完成后进
 
 ## 恢复中断任务
 
-LangGraph 状态保存在 `checkpoints.sqlite`，CLI 友好的任务索引保存在 `data/agent_runs.sqlite`。发生 request timeout、终端中断或人工审核暂停时，不要删除这些文件；重新运行 `main.py`，用 `--runs` 选择任务，或直接使用 `--resume <run_id-or-thread_id>`。每个动态视觉合同成功生成后立即 checkpoint；恢复时从最后一个完整且哈希一致的合同继续，不重复已完成的下载或图片生成事务。视觉阶段的 `VisualProductionInterrupted`（Design Plan QA 或 Render QA 连续失败达到上限）也允许 `--resume`。旧 v1/v2 checkpoint 会被 `src/editorial_carousel/legacy.py` 迁移到 `llm_scene_v3`（丢弃旧视觉状态，在 assembler 后重新进入）。
+LangGraph 状态保存在 `checkpoints.sqlite`，CLI 友好的任务索引保存在 `data/agent_runs.sqlite`。发生 request timeout、终端中断或人工审核暂停时，不要删除、迁移或重建这些文件；重新运行 `main.py`，用 `--runs` 选择任务，或直接使用 `--resume <run_id-or-thread_id>`。每个动态视觉合同成功生成后立即 checkpoint；恢复时从最后一个完整且哈希一致的合同继续，不重复已完成的下载或图片生成事务。视觉阶段的 `VisualExecutionInterrupted` 也允许 `--resume`。旧 v1/v2/v3 checkpoint 不支持当前生产恢复；不要用新 run 替代旧 checkpoint，也不要把它们迁移到 v4。
 
 ## 发布产物
 
@@ -116,24 +122,18 @@ outputs/publish/<date>-<domain>-<title>/
 └── publish-attestation.json
 ```
 
-- 10 个合同 JSON：`llm_scene_v3` 动态视觉链的每个合同单独持久化（content atoms、visual direction、asset manifest、design plan、design plan QA、render manifest、render QA、visual critique、content lock、final policy attestation）。
+- 10 个合同 JSON：`llm_scene_v4` 动态视觉链的每个合同单独持久化（content atoms、visual direction、asset manifest、design plan、design plan QA、render manifest、render QA、visual critique、content lock、final policy attestation）。
 - `pages/`：按 RenderManifest 顺序排列的 5–18 张 1080×1440 PNG。
 - `contact-sheet.png`：整套 carousel 的接触表，供人工视觉检查。
-- `publish-attestation.json`：`workflow_version=llm_scene_v3` 的整体绑定，记录 10 个合同的 canonical sha256 和每个 PNG 的字节 sha256；导出采用 staging + 原子提升，不覆盖已存在的 canonical 包。
+- `publish-attestation.json`：`workflow_version=llm_scene_v4` 的整体绑定，记录 10 个合同的 canonical sha256 和每个 PNG 的字节 sha256；导出采用 staging + 原子提升，不覆盖已存在的 canonical 包。
 
 不要手工修改 canonical JSON、ContentLock、manifest 或已验证图片后声称它们仍然通过审核。需要改变内容时，应从 Human Review 或重新运行工作流开始。
 
-## llm_scene_v4（预发布，默认仍为 v3）
+## llm_scene_v4（当前生产）
 
-`llm_scene_v4` 是下一代视觉生产链（语义建模 → 作者化 → 构图/布局 → Q0–Q3 硬门 → 盲评审美 → 哈希绑定人工审核 → Final Guard），已通过 G0–G3 离线门，但**默认工作流仍是 `llm_scene_v3`**。只有在 G4 shadow 盲评报告经人工批准后才会切换默认（切换只改选择器，回滚同样只改选择器）。v4 的命令面：
+`llm_scene_v4` 是生产视觉链（语义建模 → 作者化 → 构图/布局 → Q0–Q3 硬门 → 盲评审美 → 哈希绑定人工审核 → Final Guard）。正常 CLI 不提供工作流切换参数，也没有 `--campaign` 选项；新 run 默认且只能创建 v4。v4 的命令面：
 
 ```bash
-# 新 run 显式选择 v4（默认不传即 v3）
-python main.py --visual-workflow llm_scene_v4 --new --domain beauty ...
-
-# 从一个 v3 run 的 assembler 副本派生链接的 v4 shadow run（源 run 只读）
-python main.py --shadow-v4-from <run_id>
-
 # v4 人工审核（WAITING_HUMAN 后的本地 review CLI，graph-free）
 python main.py --review-show <run>
 python main.py --review-submit <run> --review-intent intent.json
@@ -141,7 +141,19 @@ python main.py --review-verify <run> --review-reference reference.json
 python main.py --resume <run>
 ```
 
-v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 追加 append-only 决定记录并绑定全部合同/页面/素材字节哈希，`--review-verify` 重开决定与字节验证，`--resume` 从决定记录继续图。shadow run 的评估 bundle 只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的"版本选择与 llm_scene_v4"章节。
+v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 追加 append-only 决定记录并绑定全部合同/页面/素材字节哈希，`--review-verify` 重开决定与字节验证，`--resume` 从决定记录继续图。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
+
+### 紧急停止与 v4 回滚
+
+发现生产问题时，先在受控环境设置 `XHS_AGENT_DISABLE_NEW_RUNS=1`，停止未来新 run，
+再用 `--runs`、`--resume` 和 review 命令处理已有 v4 run。开关不删除 checkpoint 或
+registry 行；恢复路径仍按 registry 中的 v4 身份执行。
+
+回滚应部署上一个已验证的 v4 release（或恢复本次 v4 release 的默认选择器），只影响
+未来新 run；已经存在的 v4 checkpoint 必须继续由 v4 恢复。回滚期间绝不切换到
+`llm_scene_v3`，不迁移或删除状态，也不通过正常 CLI 伪造 campaign 参数。恢复新 run 前，
+先在临时 registry/checkpoint 上完成 `--new` 被拒绝、`--runs` 可用和 v4 resume 可用的
+离线演练，再清除环境变量。
 
 ## 测试与质量检查
 
@@ -205,8 +217,8 @@ python -m playwright install chromium
 - [当前 workflow](docs/architecture/workflow.md)
 - [当前 editorial contracts](docs/architecture/editorial-contracts.md)
 - [持久化与素材安全](docs/architecture/persistence-and-assets.md)
-- `src/graph.py`：LangGraph 拓扑（`llm_scene_v3`）
-- `src/schemas/`：v3 内容、视觉、素材、scene graph、渲染和 ContentLock 合同
+- `src/graph_v4.py`：LangGraph 拓扑（`llm_scene_v4`）
+- `src/schemas/`：v4 内容、视觉、素材、scene graph、渲染和 ContentLock 合同
 - `src/utils.py`：跨节点共享的小工具（`get_value`/`require_contract`/`required_directive_ids`）
 - `src/visual_design/geometry.py`：Design Plan QA 与 Render QA 共用的 box 几何判定
 - `src/rendering/scene/`：通用 scene→HTML 编译器与字体解析
