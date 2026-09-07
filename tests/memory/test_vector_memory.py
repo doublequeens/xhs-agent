@@ -29,11 +29,73 @@ class FakeCollection:
         return 1
 
 
+def test_upsert_preserves_existing_xhs_contents_inputs_and_scalar_metadata(monkeypatch, tmp_path):
+    collection = FakeCollection()
+    client = FakeClient(collection)
+
+    monkeypatch.setattr("memory.vector_memory.chromadb.PersistentClient", lambda path: client)
+    monkeypatch.setattr("memory.vector_memory.embed_texts", lambda texts: [[0.1, 0.2] for _ in texts])
+
+    memory = XHSVectorMemory(persist_dir=tmp_path / "chroma")
+    memory.upsert_content(
+        content_id="content-v4",
+        embedding_text="防晒 通勤 上班族",
+        metadata={
+            "content_id": "content-v4",
+            "status": "reviewed",
+            "topic": "防晒",
+            "angle": "通勤",
+            "title": "防晒三步",
+            "target_group": "上班族",
+            "created_at": "2026-09-08T12:00:00+08:00",
+            "published_at": "",
+            "performance_level": "unknown",
+            "domain": "beauty",
+            "subdomain": "skincare",
+            "content_intent": "how_to",
+            "profile_version": "beauty-v1",
+            "risk_level": "low",
+        },
+    )
+
+    assert client.collection_kwargs == {
+        "name": "xhs_contents",
+        "metadata": {"description": "XHS content semantic memory"},
+    }
+    assert collection.upsert_calls == [
+        {
+            "ids": ["content-v4"],
+            "documents": ["防晒 通勤 上班族"],
+            "embeddings": [[0.1, 0.2]],
+            "metadatas": [
+                {
+                    "content_id": "content-v4",
+                    "status": "reviewed",
+                    "topic": "防晒",
+                    "angle": "通勤",
+                    "title": "防晒三步",
+                    "target_group": "上班族",
+                    "created_at": "2026-09-08T12:00:00+08:00",
+                    "published_at": "",
+                    "performance_level": "unknown",
+                    "domain": "beauty",
+                    "subdomain": "skincare",
+                    "content_intent": "how_to",
+                    "profile_version": "beauty-v1",
+                    "risk_level": "low",
+                }
+            ],
+        }
+    ]
+
+
 class FakeClient:
     def __init__(self, collection: FakeCollection):
         self.collection = collection
+        self.collection_kwargs = None
 
-    def get_or_create_collection(self, **_kwargs):
+    def get_or_create_collection(self, **kwargs):
+        self.collection_kwargs = kwargs
         return self.collection
 
 
