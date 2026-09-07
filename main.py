@@ -24,9 +24,9 @@ from src.editorial_carousel.workflow_selection import (
     build_graph_for_run,
     select_workflow_context,
 )
-from src.graph import (
+from src.graph import create_graph
+from src.visual_runtime.checkpointing import (
     DEFAULT_CHECKPOINT_PATH,
-    create_graph,
     delete_all_checkpoints,
     delete_checkpoint_thread,
 )

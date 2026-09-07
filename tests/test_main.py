@@ -19,9 +19,6 @@ def _load_main(monkeypatch):
     models.set_default_provider = lambda _provider: None
     graph = ModuleType("src.graph")
     graph.create_graph = lambda: object()
-    graph.DEFAULT_CHECKPOINT_PATH = Path("checkpoints.sqlite")
-    graph.delete_checkpoint_thread = lambda _thread_id, _path=None: None
-    graph.delete_all_checkpoints = lambda _path=None: 0
     memory_memory_manager = ModuleType("memory.memory_manager")
 
     class FakeMemoryManager:
