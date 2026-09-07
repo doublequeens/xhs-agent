@@ -231,7 +231,7 @@ python tests/integration/render_v4_shadow_review.py \
 
 report 命令会再次从同一 durable ledger 收集 evidence，重新构建 baseline/shadow bundle 并核对锁定
 public v4 page/contact hash；`VariantBundle.attempts/latency/revision_rounds` 只是展示字段，绝不进入 Gate。
-Gate 的 attempts、latency、revision lineage 只从 Attempt Ledger projection 推导，阈值只来自固定 fixture。
+Gate 的 attempts、latency 只从 Attempt Ledger projection 推导；revision lineage 只从持久化的 `RevisionEventV4` stream 推导，阈值只来自固定 fixture。
 
 脱敏 Markdown 只写 campaign ID/date、安全 reviewer role、case IDs、真实数值与阈值、calibration/Gate
 状态、closed failure categories、tested source tree、closed command outcome/count 和 approval status；不会转录原始 reason/rationale、主题、

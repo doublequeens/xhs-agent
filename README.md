@@ -59,10 +59,10 @@ set +a
 python main.py --help
 ```
 
-创建一个新的美容护肤任务：
+创建一个新的美容护肤任务（新 run 固定为 `llm_scene_v4`）：
 
 ```bash
-python main.py --new --domain beauty --subdomain skincare --focus_keyword "夏季防晒" --provider glm
+python main.py --new --domain beauty --subdomain skincare --focus_keyword "夏季防晒"
 ```
 
 查看最近任务。默认显示最新 20 条，可恢复任务会显示业务摘要、断点节点和短 ID；需要复制完整 thread ID 时使用 `--verbose`：
@@ -99,14 +99,14 @@ Human Review 是显式中断，统一在所有硬 QA 和审美复核完成后进
 
 ## 恢复中断任务
 
-LangGraph 状态保存在 `checkpoints.sqlite`，CLI 友好的任务索引保存在 `data/agent_runs.sqlite`。发生 request timeout、终端中断或人工审核暂停时，不要删除、迁移或重建这些文件；重新运行 `main.py`，用 `--runs` 选择任务，或直接使用 `--resume <run_id-or-thread_id>`。每个动态视觉合同成功生成后立即 checkpoint；恢复时从最后一个完整且哈希一致的合同继续，不重复已完成的下载或图片生成事务。视觉阶段的 `VisualExecutionInterrupted` 也允许 `--resume`。旧 v1/v2/v3 checkpoint 不支持当前生产恢复；不要用新 run 替代旧 checkpoint，也不要把它们迁移到 v4。
+LangGraph 状态保存在 `checkpoints.sqlite`，CLI 友好的任务索引保存在 `data/agent_runs.sqlite`。发生 request timeout、终端中断或人工审核暂停时，不要删除、迁移或重建当前 v4 状态；重新运行 `main.py`，用 `--runs` 选择任务，或直接使用 `--resume <run_id-or-thread-id>`。每个动态视觉合同成功生成后立即 checkpoint；恢复时从最后一个完整且哈希一致的合同继续，不重复已完成的下载或图片生成事务。视觉阶段的 `VisualExecutionInterrupted` 也允许 `--resume`。旧 v1/v2/v3 checkpoint 不支持当前生产恢复；确认不再需要后用户可以自行删除，系统不会迁移或重建旧状态。
 
 ## 发布产物
 
 验证通过后，发布目录形状如下（目录名中的日期、domain 和标题由实际任务生成）：
 
 ```text
-outputs/publish/<date>-<domain>-<title>/
+outputs/publish/<date>-<run_id>-<title>/
 ├── content_atom_set.json
 ├── visual_direction_plan.json
 ├── asset_manifest.json
@@ -131,7 +131,7 @@ outputs/publish/<date>-<domain>-<title>/
 
 ## llm_scene_v4（当前生产）
 
-`llm_scene_v4` 是生产视觉链（语义建模 → 作者化 → 构图/布局 → Q0–Q3 硬门 → 盲评审美 → 哈希绑定人工审核 → Final Guard）。正常 CLI 不提供工作流切换参数，也没有 `--campaign` 选项；新 run 默认且只能创建 v4。v4 的命令面：
+`llm_scene_v4` 是生产视觉链（语义建模 → 作者化 → 构图/布局 → Q0–Q3 硬门 → 盲评审美 → 哈希绑定人工审核 → Final Guard）。正常 CLI 不提供 `--visual-workflow` 或 `--shadow-v4-from`，也没有 `--campaign` 选项；新 run 默认且只能创建 v4。`--campaign` 只存在于 `tests/integration/render_v4_shadow_review.py`，仅供另行授权的 G4 shadow 比较工具使用。v4 的命令面：
 
 ```bash
 # v4 人工审核（WAITING_HUMAN 后的本地 review CLI，graph-free）
@@ -141,7 +141,9 @@ python main.py --review-verify <run> --review-reference reference.json
 python main.py --resume <run>
 ```
 
-v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 追加 append-only 决定记录并绑定全部合同/页面/素材字节哈希，`--review-verify` 重开决定与字节验证，`--resume` 从决定记录继续图。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
+v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 追加 append-only 决定记录并绑定全部合同/页面/素材字节哈希，`--review-verify` 重开决定与字节验证，随后用 `--resume` 继续图。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
+
+本次 cutover 不声称 G4 比较战役已执行或通过：G4 仍是另行授权的 shadow 比较工作，当前没有 comparative baseline。项目所有者已授权直接切换到 v4；v3 物理代码、旧 checkpoint 迁移边界和 v3-only 测试的退休是后续独立计划。
 
 ### 紧急停止与 v4 回滚
 
@@ -149,9 +151,9 @@ v4 的人工审核在本地 review workspace（`file://.../review/index.html`）
 再用 `--runs`、`--resume` 和 review 命令处理已有 v4 run。开关不删除 checkpoint 或
 registry 行；恢复路径仍按 registry 中的 v4 身份执行。
 
-回滚应部署上一个已验证的 v4 release（或恢复本次 v4 release 的默认选择器），只影响
+回滚只能部署上一个已验证的 v4 release（或恢复本次 v4 release 的默认选择器），只影响
 未来新 run；已经存在的 v4 checkpoint 必须继续由 v4 恢复。回滚期间绝不切换到
-`llm_scene_v3`，不迁移或删除状态，也不通过正常 CLI 伪造 campaign 参数。恢复新 run 前，
+`llm_scene_v3`，不迁移或删除当前 v4 状态，也不通过正常 CLI 伪造 campaign 参数。恢复新 run 前，
 先在临时 registry/checkpoint 上完成 `--new` 被拒绝、`--runs` 可用和 v4 resume 可用的
 离线演练，再清除环境变量。
 

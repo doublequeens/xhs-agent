@@ -67,8 +67,8 @@ registry 行之前拒绝 `--new`、交互式 `n` 和无可恢复任务时的自�
 ## 旧 checkpoint 边界
 
 旧 v1/v2/v3 checkpoint 不属于当前生产恢复面，`src/editorial_carousel/legacy.py` 仅保留
-历史兼容代码和断言，不在新 run 或恢复路径中迁移旧状态。不得删除、重建或迁移旧
-checkpoint；未知版本 fail-closed。
+历史兼容代码和断言，不在新 run 或恢复路径中迁移旧状态。未知版本 fail-closed。用户可在
+确认不再需要后自行删除旧 checkpoint；系统不会替用户迁移、重建或转换旧状态。
 
 当前 v4 CLI 不接受旧 checkpoint 作为恢复目标。不得把旧状态转换成 v4，也不得通过
 新 run 绕过旧 checkpoint 的故障处理。
@@ -84,9 +84,12 @@ checkpoint；未知版本 fail-closed。
 
 ## 版本选择与 llm_scene_v4（当前生产）
 
-`llm_scene_v4` 已通过 G0–G5 离线门，当前是唯一的新 production run 路径。正常 CLI
-不提供工作流切换参数，也没有 `--campaign` 参数；registry 中的 v4 身份在 checkpoint
-之前确定，并在恢复时保持不可变。
+`llm_scene_v4` 是当前唯一的新 production run 路径。正常 CLI 不提供
+`--visual-workflow` 或 `--shadow-v4-from`，也没有 `--campaign` 参数；`--campaign`
+只存在于 `tests/integration/render_v4_shadow_review.py`，仅供另行授权的 G4 shadow 比较工具
+使用。registry 中的 v4 身份在 checkpoint 之前确定，并在恢复时保持不可变。项目所有者已
+授权在没有 comparative baseline 的情况下直接 cutover；G4 比较战役未执行、未通过，不能
+被文档或离线工具就地宣称通过。
 
 ### checkpoint 之前的版本选择
 
@@ -117,12 +120,14 @@ v4 的 Human Review 中断后，主程序把 run 标记为 `WAITING_HUMAN` 并�
 python main.py --review-show <run>      # 打印 review/index.html 的 file:// URI
 python main.py --review-submit <run> --review-intent intent.json   # 追加 append-only 决定
 python main.py --review-verify <run> --review-reference reference.json  # 重开全部字节验证
-python main.py --resume <run>           # 决定写入 decision.json 后恢复图
+python main.py --resume <run>           # 在已验证决定边界后恢复图
 ```
 
 shadow 评估只能由受控离线工具创建；正常生产 CLI 不提供 `--campaign` 或跨版本派生参数。
 
 ### 发布门与回滚
 
-- **G0** 基线 fixture replay / v3 恢复 / shadow 隔离；**G1** timeout/retry/resume/crash 注入；**G2** 三 Grammar 真实渲染过全部硬 QA；**G3** 已知坏页被拦截、已审核字节即发布字节；**G4** shadow 盲评（≥10 主题约 80 页、≥80% better-or-equal、零 critical 回归、尝试/修订/时延预算内，阈值预声明在 `tests/fixtures/llm_scene_v4/quality_manifest.json` 且调用方不可放宽）；**G5** 文档、回滚演练与全套验证。G0–G3 已离线通过；G4 等待凭证背书的手动战役与人工报告批准。
+- **G0** 基线 fixture replay / v3 恢复 / shadow 隔离；**G1** timeout/retry/resume/crash 注入；**G2** 三 Grammar 真实渲染过全部硬 QA；**G3** 已知坏页被拦截、已审核字节即发布字节；**G4** shadow 盲评（≥10 主题约 80 页、≥80% better-or-equal、零 critical 回归、尝试/修订/时延预算内，阈值预声明在 `tests/fixtures/llm_scene_v4/quality_manifest.json` 且调用方不可放宽）；**G5** 文档、回滚演练与全套验证。G0–G3 已离线通过；G4 未执行、未通过，本次直接 cutover 由项目所有者授权且没有 comparative baseline；G5 只记录当前 v4 边界和 clean-room 证据。
 - **回滚**：先设置 `XHS_AGENT_DISABLE_NEW_RUNS=1`，保留并继续处理已有 v4 checkpoint；再部署上一个已验证的 v4 release（或恢复本次 v4 release 的默认选择器）。回滚只影响未来新 run，已有 v4 checkpoint 继续用 v4 图恢复。回滚**绝不切换到 `llm_scene_v3`**，不删除或迁移状态；恢复新 run 前须在临时 registry/checkpoint 上完成 `--new` 被拒绝、`--runs` 可用和 v4 resume 可用的离线演练。
+
+v3 graph/nodes/contracts 的物理删除、旧 checkpoint 迁移边界的清理和 v3-only tests 的退休不属于本次 cutover；这些是独立的后续计划。
