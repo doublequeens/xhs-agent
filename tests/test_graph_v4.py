@@ -88,6 +88,20 @@ def test_v4_visual_topology_has_no_page_designer_or_design_reviser():
     assert {"content_writer", "shadow_artifact_writer"} <= nodes
 
 
+def test_v4_graph_resolves_the_v4_writer_module_attribute_at_build_time(monkeypatch):
+    from src.nodes.v4 import content_writer as v4content_writer
+    from src.graph_v4 import create_graph_v4
+
+    def sentinel(_state):
+        return {"data_writed": True}
+
+    monkeypatch.setattr(v4content_writer, "content_writer_v4_node", sentinel)
+    graph = create_graph_v4(checkpointer=InMemorySaver())
+
+    node = graph.get_graph().nodes["content_writer"].data
+    assert node.func is sentinel
+
+
 def test_v4_graph_keeps_every_shared_content_chain_node():
     from src.graph_v4 import create_graph_v4
 

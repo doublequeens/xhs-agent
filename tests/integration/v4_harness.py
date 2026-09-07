@@ -11,8 +11,12 @@ tests exercise routing and boundary semantics rather than providers.
 
 from __future__ import annotations
 
+import copyreg
+import io
+import pickle
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -31,6 +35,38 @@ from src.nodes.v4 import render as v4render
 
 class HarnessStopped(Exception):
     """Raised by stubs to halt the graph at a controlled point."""
+
+
+def _restore_mapping_proxy(value):
+    return MappingProxyType(value)
+
+
+def _reduce_mapping_proxy(value):
+    return _restore_mapping_proxy, (dict(value),)
+
+
+class _ObjectCheckpointSerializer:
+    """Preserve exact reviewed fixture objects across the synthetic hop.
+
+    The production checkpoint serializer intentionally rehydrates contracts
+    through canonical JSON at review boundaries.  This helper only supports
+    the approved-terminal injection seam, where the fixture is already the
+    verified Human Review output and the test must keep tuple-valued decision
+    fields exact while executing the real downstream graph nodes.
+    """
+
+    def dumps_typed(self, value):
+        buffer = io.BytesIO()
+        pickler = pickle.Pickler(buffer)
+        pickler.dispatch_table = {
+            **copyreg.dispatch_table,
+            MappingProxyType: _reduce_mapping_proxy,
+        }
+        pickler.dump(value)
+        return "pickle", buffer.getvalue()
+
+    def loads_typed(self, value):
+        return pickle.loads(value[1])
 
 
 class V4Harness:
@@ -57,7 +93,6 @@ class V4Harness:
         self.revision_id = identity.revision_id
         self.shadow_root = tmp_path / "outputs" / "shadow"
         self.publish_root_sentinel = tmp_path / "outputs" / "publish"
-        self.content_writer_calls: list[dict] = []
         self.critic_calls = 0
         self._stop_after_failures: int | None = None
 
@@ -323,12 +358,6 @@ class V4Harness:
 
         monkeypatch.setattr(v4critic, "aesthetic_critic_node", critic)
 
-        def content_writer_sentinel(state):
-            self.content_writer_calls.append(dict(state))
-            return {"current_node": "CONTENT_WRITER", "data_writed": True}
-
-        monkeypatch.setattr(nodes, "content_writer_node", content_writer_sentinel)
-
     # -- driving ---------------------------------------------------------
 
     def initial_state(self, run_mode: str) -> dict[str, Any]:
@@ -388,6 +417,46 @@ class V4Harness:
         config = self.config()
         graph.invoke(self.initial_state(run_mode), config)
         return graph, config
+
+    def run_approved_production_with_writer(self, writer) -> dict[str, Any]:
+        """Execute the real Final Guard and production terminal with ``writer``.
+
+        The approved state is built from the real reviewed v4 fixture, so this
+        path still executes the graph's Final Guard and run-mode conditional
+        edge.  The supplied writer is injected at graph-build time; callers
+        can therefore capture the terminal call without opening a production
+        SQLite/Chroma manager.
+        """
+
+        self.monkeypatch.setattr(
+            graph_v4_module.v4content_writer,
+            "content_writer_v4_node",
+            writer,
+        )
+        graph = graph_v4_module.create_graph_v4(
+            checkpointer=InMemorySaver(serde=_ObjectCheckpointSerializer())
+        )
+        config = self.config()
+        approved = approved_terminal_state(self.tmp_path)
+        approved.update(
+            {
+                "run_id": self.thread_id,
+                "workflow_version": "llm_scene_v4",
+                "run_mode": "production",
+                "candidate_id": self.candidate_id,
+                "revision_id": self.revision_id,
+                "revision": 1,
+            }
+        )
+        # Treat the reviewed fixture as the exact Human Review node output;
+        # ``invoke`` then executes the real Final Guard and its production
+        # conditional edge before running the injected writer.
+        graph.update_state(config, approved, as_node="human_review")
+        graph.invoke(None, config)
+        state = graph.get_state(config)
+        values = dict(state.values)
+        values["__next__"] = state.next
+        return values
 
 
 def resume_with_intent(graph, config, intent: dict) -> dict[str, Any]:

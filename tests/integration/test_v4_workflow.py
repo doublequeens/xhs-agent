@@ -8,6 +8,7 @@ import pytest
 from langgraph.types import Command
 
 from src.schemas.v4.revision import VisualExecutionInterrupted
+from src.nodes.v4 import content_writer as v4content_writer
 
 from tests.integration.v4_harness import (
     HarnessStopped,
@@ -17,6 +18,10 @@ from tests.integration.v4_harness import (
 
 
 def test_shadow_terminal_never_reaches_content_writer(monkeypatch, tmp_path):
+    def forbidden_writer(_state, **_kwargs):
+        raise AssertionError("shadow terminal invoked the production writer")
+
+    monkeypatch.setattr(v4content_writer, "content_writer_v4_node", forbidden_writer)
     harness = V4Harness(monkeypatch, tmp_path)
     graph, config = harness.run_until_review_interrupt(
         run_mode="shadow", critic_passes=True
@@ -27,7 +32,6 @@ def test_shadow_terminal_never_reaches_content_writer(monkeypatch, tmp_path):
     values = resume_with_intent(graph, config, {"action": "APPROVE"})
 
     assert values["current_node"] == "SHADOW_ARTIFACT_WRITER"
-    assert harness.content_writer_calls == []
     assert values["review_status"] == "approved"
     assert values["final_policy_guard_passed_v4"] is True
     bundle = Path(values["shadow_bundle_path"])
@@ -36,19 +40,39 @@ def test_shadow_terminal_never_reaches_content_writer(monkeypatch, tmp_path):
     assert not harness.publish_root_sentinel.exists()
 
 
-def test_production_terminal_reaches_content_writer_with_attestation(
-    monkeypatch, tmp_path
-):
-    harness = V4Harness(monkeypatch, tmp_path)
-    graph, config = harness.run_until_review_interrupt(
-        run_mode="production", critic_passes=True
-    )
-    values = resume_with_intent(graph, config, {"action": "APPROVE"})
+def test_v4_graph_uses_v4_content_writer(monkeypatch, tmp_path):
+    calls = []
 
-    assert len(harness.content_writer_calls) == 1
+    def writer(state):
+        calls.append(state)
+        return {"current_node": "CONTENT_WRITER", "data_writed": True}
+
+    monkeypatch.setattr(v4content_writer, "content_writer_v4_node", writer)
+    harness = V4Harness(monkeypatch, tmp_path)
+    values = harness.run_approved_production_with_writer(writer)
+
+    assert len(calls) == 1
     assert values["current_node"] == "CONTENT_WRITER"
     assert values["final_policy_attestation_v4"].passed is True
     assert values["final_policy_attestation_v4"].action == "APPROVE"
+
+
+def test_shadow_terminal_never_invokes_a_database_factory(
+    monkeypatch, tmp_path
+):
+    def forbidden_writer(_state, *, database_factory=None):
+        raise AssertionError("shadow terminal invoked the production database factory")
+
+    monkeypatch.setattr(v4content_writer, "content_writer_v4_node", forbidden_writer)
+    harness = V4Harness(monkeypatch, tmp_path)
+    graph, config = harness.run_until_review_interrupt(
+        run_mode="shadow", critic_passes=True
+    )
+
+    values = resume_with_intent(graph, config, {"action": "APPROVE"})
+
+    assert values["current_node"] == "SHADOW_ARTIFACT_WRITER"
+    assert values["review_status"] == "approved"
 
 
 def test_failed_q4_routes_to_revision_and_exhausts_budget_durable_across_resume(
