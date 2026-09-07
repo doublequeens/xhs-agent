@@ -398,4 +398,143 @@ def resume_with_intent(graph, config, intent: dict) -> dict[str, Any]:
     return values
 
 
-__all__ = ["HarnessStopped", "V4Harness", "resume_with_intent"]
+def approved_terminal_state(tmp_path: Path) -> dict[str, Any]:
+    """Build one complete, approved v4 terminal state for adapter tests.
+
+    The graph harness historically used ``ContentLock.model_dump()`` as its
+    ``publish_package`` stand-in.  That is sufficient for visual routing but
+    not for the business fields consumed by the memory writer.  This fixture
+    keeps the real reviewed contracts, workspace, append-only decision and
+    rendered bytes from :func:`reviewed_state`, then supplies the complete
+    assembler/R2/domain metadata around that exact locked visible copy.
+    """
+
+    from src.domain.models import DomainContext
+    from src.schemas.content_contract import ContentContract
+    from src.schemas.decision import R2ContentSnapShoot, RevisionMeta
+    from src.schemas.r2_output import R2ComplianceAudit, R2Output
+    from src.schemas.topic import TopicItem
+    from src.schemas.topic_signal import CreativeSeed
+    from src.schemas.narrative import NarrativeBeat, NarrativePlan
+    from tests.v4_review_state import reviewed_state
+
+    state, inputs, _workspace, _result = reviewed_state(tmp_path)
+    lock = inputs.content_lock
+    package = lock.model_dump(mode="python")
+    package.update(
+        {
+            "content_contract": ContentContract(
+                audience="护肤人群",
+                trigger_situation="换季出现不适",
+                decision_problem="不知道如何调整护肤步骤",
+                first_screen_promise="看完知道如何调整护肤步骤",
+                screenshot_asset="checklist",
+                proof_asset="none",
+                visual_mode="text_card",
+                content_job="follow_steps",
+                primary_visual_family="step_flow",
+                primary_visual_subject="checklist",
+                proof_mode="none",
+                page_count_hint=len(inputs.render_manifest.pages),
+            ).model_dump(mode="python"),
+            "content_format": "educational_cards",
+            "visual_style": "domain_editorial",
+            "domain": "beauty",
+            "subdomain": "skincare",
+            "content_intent": "how_to",
+            "profile_version": "beauty-v1",
+            "risk_level": "low",
+        }
+    )
+    narrative_plan = NarrativePlan(
+        narrative_form="step_tutorial",
+        beats=[
+            NarrativeBeat(beat_id="beat-1", kind="hook", purpose="先建立判断入口"),
+            NarrativeBeat(beat_id="beat-2", kind="explanation", purpose="说明当前问题"),
+            NarrativeBeat(beat_id="beat-3", kind="steps", purpose="给出执行步骤"),
+            NarrativeBeat(beat_id="beat-4", kind="summary", purpose="收束可保存要点"),
+        ],
+        saveable_beat=NarrativeBeat(
+            beat_id="beat-4", kind="summary", purpose="收束可保存要点"
+        ),
+        closing_mode="focused_question",
+    )
+    snapshot = R2ContentSnapShoot(
+        draft_id="draft-v4-001",
+        revised_title=lock.title,
+        revised_md=lock.content,
+        topic_id=lock.topic_id,
+        topic=lock.topic,
+        angle_id=lock.angle_id,
+        angle=lock.angle,
+        target_group=lock.target_group,
+        core_pain=lock.core_pain,
+        best_cover_copy=lock.cover_copy,
+        narrative_plan=narrative_plan,
+    )
+    state.update(
+        {
+            "publish_package": package,
+            "trends": [
+                TopicItem(
+                    topic_id=lock.topic_id,
+                    topic=lock.topic,
+                    target_group=lock.target_group,
+                    core_pain=lock.core_pain,
+                    hook="先看当前反应再调整",
+                    content_form="educational_cards",
+                    risk_note="不作医疗诊断",
+                    domain="beauty",
+                    subdomain="skincare",
+                    content_intent="how_to",
+                    risk_level="low",
+                    risk_flags=["medical-adjacent"],
+                    content_contract=ContentContract.model_validate(
+                        package["content_contract"]
+                    ),
+                    creative_seed=CreativeSeed(
+                        signal_type="evergreen_context",
+                        signal_name="护肤基础",
+                        why_now="换季需要低门槛调整",
+                        domain_translation="把护肤步骤讲清楚",
+                        evergreen_pain=lock.core_pain,
+                        timely_framing="从当前反应开始",
+                    ),
+                )
+            ],
+            "domain_context": DomainContext(
+                domain="beauty",
+                subdomain="skincare",
+                classification_source="explicit",
+                classification_confidence=1.0,
+                profile_version="beauty-v1",
+                risk_level="low",
+            ),
+            "r2_output": R2Output(
+                content_snapshot=snapshot,
+                compliance_audit=R2ComplianceAudit(
+                    compliance_status="fully_compliant",
+                    block_publish=False,
+                    matched_policy_rules=["beauty-v1"],
+                ),
+                revision_meta=RevisionMeta(
+                    revision_id="r2-v4-001",
+                    round=1,
+                    diff_summary=[],
+                    next_actions=[],
+                ),
+            ),
+        }
+    )
+    from src.visual_design.v4.tokens import get_family_tokens
+
+    state["family_tokens"] = get_family_tokens(inputs.visual_direction_plan.template_family)
+    return state
+
+
+__all__ = [
+    "HarnessStopped",
+    "V4Harness",
+    "approved_terminal_state",
+    "resume_with_intent",
+]
