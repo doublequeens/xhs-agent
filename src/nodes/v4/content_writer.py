@@ -1,16 +1,12 @@
-"""Adapter from an approved v4 terminal state to the existing memory record.
-
-Task 1 deliberately stops at the pure ``ContentRecord`` boundary.  Database
-persistence belongs to the follow-up writer task; this module only reruns the
-Final Guard, verifies the exact rendered bytes, and performs the established
-v3 schema mapping without carrying storyboard state forward.
-"""
+"""Persist an approved v4 terminal state using the established memory schema."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from examples.memory_demo import make_content_id
+from memory.memory_manager import XHSMemoryManager, utc_now_iso
 from memory.models import ContentRecord
 from src.domain.topic_metadata import get_topic_metadata
 from src.nodes.v4.final_guard import (
@@ -305,4 +301,64 @@ def build_content_record_v4(
     )
 
 
-__all__ = ["build_content_record_v4", "verified_rendered_paths_v4"]
+def content_writer_v4_node(
+    state: Mapping[str, Any],
+    *,
+    database_factory: Callable[[], XHSMemoryManager] | None = None,
+) -> dict[str, bool]:
+    """Persist one approved v4 record to structured and vector memory.
+
+    The structured write happens first so an unsuccessful vector write can be
+    compensated with the manager's existing deletion operation.  Both stores
+    are queried after the writes; a positive result is never returned without
+    confirmation from each store.
+    """
+
+    record = build_content_record_v4(
+        state,
+        content_id=make_content_id(),
+        created_at=utc_now_iso(),
+    )
+    database = (
+        database_factory()
+        if database_factory is not None
+        else XHSMemoryManager("data/xhs_memory.db")
+    )
+    database.init_db("memory/schema.sql")
+
+    try:
+        database.save_generated_content(record)
+    except Exception as structured_error:
+        raise RuntimeError(
+            "Error occurred while saving generated content to structured database "
+            f"sqlite: {structured_error}"
+        ) from structured_error
+
+    try:
+        database.save_embedding_content(record)
+    except Exception as vector_error:
+        try:
+            database.delete_content_by_id(record.content_id)
+        except Exception as cleanup_error:
+            raise RuntimeError(
+                "Error occurred while saving generated content to vector database "
+                f"chromadb: {vector_error}; compensation delete failed: {cleanup_error}"
+            ) from vector_error
+        raise RuntimeError(
+            "Error occurred while saving generated content to vector database "
+            f"chromadb: {vector_error}"
+        ) from vector_error
+
+    structured_confirmed = bool(database.get_content_by_id(record.content_id))
+    vector_confirmed = bool(database.get_embedding_content_by_id(record.content_id))
+    return {
+        "data_writed": structured_confirmed and vector_confirmed,
+        "current_node": "CONTENT_WRITER",
+    }
+
+
+__all__ = [
+    "build_content_record_v4",
+    "content_writer_v4_node",
+    "verified_rendered_paths_v4",
+]
