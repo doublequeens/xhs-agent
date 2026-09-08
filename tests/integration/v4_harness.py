@@ -374,7 +374,10 @@ class V4Harness:
         }
 
     def build(self) -> Any:
-        return graph_v4_module.create_graph_v4(checkpointer=InMemorySaver())
+        return graph_v4_module.create_graph_v4(
+            checkpointer=InMemorySaver(),
+            gateway=object(),
+        )
 
     def config(self) -> dict:
         return {
@@ -434,7 +437,8 @@ class V4Harness:
             writer,
         )
         graph = graph_v4_module.create_graph_v4(
-            checkpointer=InMemorySaver(serde=_ObjectCheckpointSerializer())
+            checkpointer=InMemorySaver(serde=_ObjectCheckpointSerializer()),
+            gateway=object(),
         )
         config = self.config()
         approved = approved_terminal_state(self.tmp_path)
