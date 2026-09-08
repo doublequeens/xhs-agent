@@ -69,6 +69,16 @@ class _ObjectCheckpointSerializer:
         return pickle.loads(value[1])
 
 
+class _HarnessGateway:
+    """Minimal offline gateway for deterministic v4 graph integration tests."""
+
+    def __init__(self) -> None:
+        self.revision_events: list[tuple[str, Any]] = []
+
+    def record_revision_event(self, run_id: str, event: Any) -> None:
+        self.revision_events.append((run_id, event))
+
+
 class V4Harness:
     """Build one v4 graph around a real prebuilt review world."""
 
@@ -95,6 +105,7 @@ class V4Harness:
         self.publish_root_sentinel = tmp_path / "outputs" / "publish"
         self.critic_calls = 0
         self._stop_after_failures: int | None = None
+        self.gateway = _HarnessGateway()
 
         from src.nodes.v4 import shadow_writer as v4shadow
 
@@ -376,7 +387,7 @@ class V4Harness:
     def build(self) -> Any:
         return graph_v4_module.create_graph_v4(
             checkpointer=InMemorySaver(),
-            gateway=object(),
+            gateway=self.gateway,
         )
 
     def config(self) -> dict:
@@ -438,7 +449,7 @@ class V4Harness:
         )
         graph = graph_v4_module.create_graph_v4(
             checkpointer=InMemorySaver(serde=_ObjectCheckpointSerializer()),
-            gateway=object(),
+            gateway=self.gateway,
         )
         config = self.config()
         approved = approved_terminal_state(self.tmp_path)
