@@ -82,6 +82,6 @@ v4 视觉链以自己的严格冻结 Pydantic 合同连接语义建模、作者�
 
 - **可见文字零改写**与 v3 相同：视觉阶段只能换行、分组、强调、按语义边界分页；`VISIBLE_COPY_EDIT` 走公共失效 seam 清空全部视觉合同与 atoms 回 R2。
 - **修订预算类型化**（Task 14）：`NormalizedFailureV4`/`RevisionRequestV4`/`RevisionEventV4` 携带 fingerprint 与升级阶梯；同一 fingerprint 第三次出现（非 LAYOUT 第二次）耗尽候选并 `VisualExecutionInterrupted`；预算在 checkpoint 状态中持久，v4 恢复不重置。
-- **审核决定是信任根**：`route_after_human_review_v4` 对 Mapping 和 action result 两种入口都在返回路由前调用公共 verifier 重开 append-only 记录、外部 workspace 引用与当前合同/字节；自洽 route evidence 只是审计传输，不是授权 capability。
+- **审核决定是信任根**：`route_after_human_review_v4` 对 Mapping 和 action result 两种入口都在返回路由前调用公共 verifier 重开 append-only 记录、外部 workspace 引用与当前合同/字节；checkpoint 恢复先以 canonical JSON 重验证决定/reference（包括 tuple-valued asset decisions），再进入 Final Guard。`--resume RUN --review-reference reference.json` 只重用既有决定，不会第二次追加；当前 mutable intent 必须与五种 action 的决定、资产拒绝集合或 visible-copy payload/result hashes 完全一致。自洽 route evidence 只是审计传输，不是授权 capability。
 - **G4 发布门阈值预声明**在 quality manifest 的 `campaign` 节（≥10 主题、≥75 页、≥0.80 better-or-equal、≤14 尝试、≤2 审美修订、≤60s 请求时限），`evaluate_release_gate` 读取且调用方不可放宽；盲评 payload 完全匿名（无版本/主题泄漏），身份映射单独保存。
 - **当前 cutover 状态**：G4 比较战役未执行、未通过，当前没有 comparative baseline；项目所有者已授权直接切换到 v4。`--campaign` 仅存在于 `tests/integration/render_v4_shadow_review.py` 的另行授权工具中，不能被正常生产 CLI 调用。

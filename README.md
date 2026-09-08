@@ -75,11 +75,11 @@ python main.py --runs --verbose
 恢复任务可以传 run ID 或完整 thread ID：
 
 ```bash
-python main.py --resume <run_id-or-thread_id>
-python main.py --thread-id <thread_id>
+python main.py --resume <run_id-or-thread_id> --review-reference reference.json  # WAITING_HUMAN v4
+python main.py --thread-id <thread_id>  # non-human-waiting recovery
 ```
 
-如果不传 `--new`、`--resume` 或 `--thread-id`，CLI 会在有可恢复任务时显示列表并要求选择；没有可恢复任务时会创建新任务。`--resume` 不带值也会进入同一选择流程。`--topic_num` 控制主题信号数量，默认值为 `10`；`--provider` 支持 `glm`、`gemini`、`deepseek`。
+如果不传 `--new`、`--resume` 或 `--thread-id`，CLI 会在有可恢复任务时显示列表并要求选择；没有可恢复任务时会创建新任务。`--resume` 不带值也会进入同一选择流程。`--topic_num` 控制主题信号数量，默认值为 `5`；`--provider` 支持 `glm`、`gemini`、`deepseek`。等待人工审核的 v4 run 必须使用显式 `--resume RUN --review-reference reference.json`，引用由 `--review-submit` 输出并经 `--review-verify` 验证。
 
 新建任务只走当前生产 `llm_scene_v4`。紧急停止新建任务时设置
 `XHS_AGENT_DISABLE_NEW_RUNS=1`；它会在生成 thread ID 或写入 run registry 之前拒绝
@@ -95,9 +95,11 @@ python main.py --thread-id <thread_id>
 - [编辑图文契约](docs/architecture/editorial-contracts.md)
 - [持久化、素材与发布安全](docs/architecture/persistence-and-assets.md)
 
-Human Review 是显式中断，统一在所有硬 QA 和审美复核完成后进行一次。终端会打印发布包、风险上下文和待审核素材；输入 `yes` 才能继续，输入 `edit` 可粘贴完整 JSON 修改，输入 `no` 会记录反馈并保持审核流程。可见文字编辑会清除全部视觉合同，重新经过现代 schema、R2、assembler 和 content_atomizer。设计反馈走 Design Reviser；图片替换走 asset_resolver 重新解析并重做下游 QA。Final Guard 仍会在人工审核之后再次检查，硬 QA 永远不能被强制放行。
+Human Review 是显式中断，统一在所有硬 QA 和审美复核完成后进行一次。v4 不再使用交互式 `yes`/`edit`/`no` 问卷：先用本地 graph-free review CLI 查看 workspace，再提交 bounded intent，保存 append-only decision reference，最后以 `--resume RUN --review-reference reference.json` 通过生产图恢复。可见文字编辑会清除全部视觉合同，重新经过现代 schema、R2、assembler 和 content_atomizer。设计反馈走 Design Reviser；图片替换走 asset_resolver 重新解析并重做下游 QA。Final Guard 仍会在人工审核之后再次检查，硬 QA 永远不能被强制放行。
 
 ## 恢复中断任务
+
+`WAITING_HUMAN` v4 任务恢复时必须显式传入已验证的 `--review-reference reference.json`；Human Review 会重开既有 append-only 决定，不会重复追加。
 
 LangGraph 状态保存在 `checkpoints.sqlite`，CLI 友好的任务索引保存在 `data/agent_runs.sqlite`。发生 request timeout、终端中断或人工审核暂停时，不要删除、迁移或重建当前 v4 状态；重新运行 `main.py`，用 `--runs` 选择任务，或直接使用 `--resume <run_id-or-thread-id>`。每个动态视觉合同成功生成后立即 checkpoint；恢复时从最后一个完整且哈希一致的合同继续，不重复已完成的下载或图片生成事务。视觉阶段的 `VisualExecutionInterrupted` 也允许 `--resume`。旧 v1/v2/v3 checkpoint 不支持当前生产恢复；确认不再需要后用户可以自行删除，系统不会迁移或重建旧状态。
 
@@ -138,10 +140,10 @@ outputs/publish/<date>-<run_id>-<title>/
 python main.py --review-show <run>
 python main.py --review-submit <run> --review-intent intent.json
 python main.py --review-verify <run> --review-reference reference.json
-python main.py --resume <run>
+python main.py --resume <run> --review-reference reference.json
 ```
 
-v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 追加 append-only 决定记录并绑定全部合同/页面/素材字节哈希，`--review-verify` 重开决定与字节验证，随后用 `--resume` 继续图。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
+v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 追加 append-only 决定记录并绑定全部合同/页面/素材字节哈希，`--review-verify` 重开决定与字节验证，随后必须把同一个 reference 文件传给 `--resume`，由 Human Review 重开既有记录并继续正常路由，不会重复追加决定。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
 
 本次 cutover 不声称 G4 比较战役已执行或通过：G4 仍是另行授权的 shadow 比较工作，当前没有 comparative baseline。项目所有者已授权直接切换到 v4；v3 物理代码、旧 checkpoint 迁移边界和 v3-only 测试的退休是后续独立计划。
 

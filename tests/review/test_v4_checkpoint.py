@@ -25,9 +25,12 @@ from src.schemas.v4.review import (
     ReviewWorkspaceReferenceV4,
 )
 from src.review.v4_workspace import build_review_workspace, load_review_workspace
+from src.review.v4_decisions import verify_human_review_decision
+from src.nodes.v4.final_guard import verify_v4_final_policy
 
 from tests.review.test_v4_workspace import _inputs
 from tests.test_main import _load_main
+from tests.v4_review_state import reviewed_state
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +113,43 @@ def _waiting_registry(tmp_path: Path, thread_id: str) -> RunRegistry:
         execution_state="WAITING_HUMAN",
     )
     return registry
+
+
+def test_sqlite_checkpoint_round_trip_revalidates_review_decision(tmp_path):
+    """The production SQLite serializer may degrade tuple fields to lists."""
+
+    state, inputs, workspace, result = reviewed_state(tmp_path)
+    checkpoint_path = tmp_path / "decision-round-trip.sqlite"
+    thread_id = inputs.artifact_paths.identity.run_id
+    _write_checkpoint(
+        checkpoint_path,
+        thread_id,
+        dict(state),
+    )
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from src.checkpoint_serde import checkpoint_serializer
+
+    connection = sqlite3.connect(checkpoint_path, check_same_thread=False)
+    try:
+        saver = SqliteSaver(connection, serde=checkpoint_serializer())
+        restored = saver.get_tuple(
+            {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        )
+        assert restored is not None
+        channels = restored.checkpoint["channel_values"]
+        checked = verify_human_review_decision(
+            channels["human_review_decision_v4"],
+            channels["human_review_decision_reference_v4"],
+            workspace,
+            inputs,
+        )
+        final_guard = verify_v4_final_policy(channels)
+    finally:
+        connection.close()
+
+    assert checked == result.decision
+    assert final_guard.decision == result.decision
 
 
 # ---------------------------------------------------------------------------

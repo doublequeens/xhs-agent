@@ -9,18 +9,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.types import Command
 
 import main
 import src.graph_v4 as graph_v4_module
 from memory.memory_manager import XHSMemoryManager
 from src.nodes.v4 import content_writer as v4content_writer
-from src.nodes.v4 import human_review as v4human_review
 from src.checkpoint_serde import checkpoint_serializer
-from src.publishing.v4_artifacts import export_v4_publish_package
+import src.publishing.v4_artifacts as v4_artifacts_module
 from src.review.v4_workspace import read_review_intent
 from src.run_registry import RunRegistry
 from tests.integration.v4_harness import V4Harness, approved_terminal_state
@@ -191,29 +190,44 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
         assert read_review_intent(workspace).action == "APPROVE"
         assert submitted.reference.decision_id == verified.decision_id
 
-        # The production CLI has already appended and verified the immutable
-        # approval.  Re-entry of the graph's Human Review node would otherwise
-        # attempt a second append; this narrow test adapter reuses that exact
-        # verified action result while retaining the real route and Final Guard.
+        # Resume through the production CLI lifecycle.  The graph, checkpoint
+        # serializer, Human Review node, Final Guard, writer, exporter and run
+        # registry are all real; only the graph factory/memory/output roots are
+        # redirected to this clean-room's injected dependencies.
+        registry.close()
+        registry = None
+        monkeypatch.setattr(main, "RUN_REGISTRY_PATH", tmp_path / "agent_runs.sqlite")
+        monkeypatch.setattr(main, "DEFAULT_CHECKPOINT_PATH", checkpoint_path)
+        monkeypatch.setattr(main, "_create_v4_graph", lambda: graph)
+        monkeypatch.setattr(main, "XHSMemoryManager", lambda *_args, **_kwargs: memory)
         monkeypatch.setattr(
-            v4human_review,
-            "submit_human_review_intent",
-            lambda *_args, **_kwargs: submitted,
+            main,
+            "_resolve_run_output_dir",
+            lambda _thread_id: str(tmp_path / "render-output"),
         )
-        graph.invoke(Command(resume={"intent": {"action": "APPROVE"}}), config)
+        monkeypatch.setattr(v4_artifacts_module, "V4_PUBLISH_ROOT", tmp_path / "publish")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "main.py",
+                "--resume",
+                thread_id,
+                "--review-reference",
+                str(reference_path),
+            ],
+        )
+        main.main()
         completed_state = graph.get_state(config)
         assert completed_state.next == ()
         assert completed_state.values["final_policy_attestation_v4"].passed is True
         assert completed_state.values["current_node"] == "CONTENT_WRITER"
         assert completed_state.values["data_writed"] is True
 
-        exported = export_v4_publish_package(
-            dict(completed_state.values),
-            publish_root=tmp_path / "publish",
-        )
-        assert exported.publish_attestation.workflow_version == "llm_scene_v4"
-        assert exported.publish_attestation_path.is_file()
-        assert exported.package_directory.parent == tmp_path / "publish"
+        attestation_paths = list((tmp_path / "publish").rglob("publish-attestation.json"))
+        assert len(attestation_paths) == 1
+        attestation = json.loads(attestation_paths[0].read_text(encoding="utf-8"))
+        assert attestation["workflow_version"] == "llm_scene_v4"
 
         with sqlite3.connect(tmp_path / "xhs_memory.db") as memory_connection:
             structured_count = memory_connection.execute(
@@ -222,14 +236,16 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
         assert structured_count == 1
         assert len(vector.rows) == 1
 
-        registry.update_run(
-            thread_id,
-            status="completed",
-            execution_state="COMPLETED",
-            last_node="CONTENT_WRITER",
-        )
-        assert registry.get_by_thread_id(thread_id).execution_state == "COMPLETED"
+        completed_registry = RunRegistry(tmp_path / "agent_runs.sqlite")
+        try:
+            completed = completed_registry.get_by_thread_id(thread_id)
+            assert completed is not None
+            assert completed.execution_state == "COMPLETED"
+            assert completed.last_node == "CONTENT_WRITER"
+        finally:
+            completed_registry.close()
     finally:
         memory.close()
-        registry.close()
+        if registry is not None:
+            registry.close()
         connection.close()

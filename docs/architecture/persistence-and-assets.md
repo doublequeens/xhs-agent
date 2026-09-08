@@ -57,7 +57,7 @@ v4 视觉工件以 `ArtifactPaths`（`<base>/<run_id>/<candidate_id>/<revision_i
 
 ### Review Workspace 与 review CLI
 
-`review/` 是不可变评估树（HTML 索引、页面对比、素材证据、Q0–Q4 报告），发布前先在 staging 验证再原子提升；外部授权引用 `ReviewWorkspaceReferenceV4` 持久在图 state，`review-anchor.json` 绑定完整树指纹。本地 review CLI（`--review-show/--review-submit/--review-verify`）是 graph-free 只读 checkpoint loader：以 `mode=ro` 打开 `checkpoints.sqlite`（不 setup、不缓存连接、成功与异常路径都关闭；崩溃写者的 WAL 保持字节不动），从 channel values canonical 重验证全部合同（LangGraph 序列化会把合同重建为半成品）并只经 checkpoint 携带的外部引用加载 workspace。决定以 append-only `human-review-decision.json` 落在 revision 目录外。
+`review/` 是不可变评估树（HTML 索引、页面对比、素材证据、Q0–Q4 报告），发布前先在 staging 验证再原子提升；外部授权引用 `ReviewWorkspaceReferenceV4` 持久在图 state，`review-anchor.json` 绑定完整树指纹。本地 review CLI（`--review-show/--review-submit/--review-verify`）是 graph-free 只读 checkpoint loader：以 `mode=ro` 打开 `checkpoints.sqlite`（不 setup、不缓存连接、成功与异常路径都关闭；崩溃写者的 WAL 保持字节不动），从 channel values canonical 重验证全部合同（LangGraph 序列化会把合同重建为半成品）并只经 checkpoint 携带的外部引用加载 workspace。决定以 append-only `human-review-decision.json` 落在 revision 目录外。`WAITING_HUMAN` 恢复必须把 `--review-verify` 得到的同一个 reference 传给 `--resume RUN --review-reference reference.json`；生产 Human Review 重开该记录并校验当前 mutable intent，不重复追加决定。
 
 ### v4 发布包与 shadow 隔离
 

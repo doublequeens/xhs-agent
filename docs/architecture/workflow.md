@@ -91,6 +91,12 @@ registry 行之前拒绝 `--new`、交互式 `n` 和无可恢复任务时的自�
 授权在没有 comparative baseline 的情况下直接 cutover；G4 比较战役未执行、未通过，不能
 被文档或离线工具就地宣称通过。
 
+正常新建入口固定为：
+
+```bash
+python main.py --new --domain beauty --subdomain skincare --focus_keyword "夏季防晒"
+```
+
 ### checkpoint 之前的版本选择
 
 `src/editorial_carousel/workflow_selection.py` 在读取任何 checkpoint 之前解析不可变的工作流身份：registry 行是权威来源；新 run 固定选择 `llm_scene_v4`，已存在的 thread 不能切换版本或 run mode（mismatch fail-closed）。v4 checkpoint 不得回退到 v3 图。
@@ -120,8 +126,14 @@ v4 的 Human Review 中断后，主程序把 run 标记为 `WAITING_HUMAN` 并�
 python main.py --review-show <run>      # 打印 review/index.html 的 file:// URI
 python main.py --review-submit <run> --review-intent intent.json   # 追加 append-only 决定
 python main.py --review-verify <run> --review-reference reference.json  # 重开全部字节验证
-python main.py --resume <run>           # 在已验证决定边界后恢复图
+python main.py --resume <run> --review-reference reference.json  # 通过既有决定恢复图
 ```
+
+`WAITING_HUMAN` v4 resume 必须显式携带同一个外部 reference 文件；主程序在恢复前
+拒绝缺少 reference 的选择。Human Review 会重开并验证 append-only 决定、当前 mutable
+intent 及其 action-specific payload/hash（包括 asset rejection 与 visible-copy result），
+然后生成普通 route/state patch，不会第二次追加决定。无人工等待的 v4 中断仍可按普通
+`--resume`/`--thread-id` 恢复。
 
 shadow 评估只能由受控离线工具创建；正常生产 CLI 不提供 `--campaign` 或跨版本派生参数。
 

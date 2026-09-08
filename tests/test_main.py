@@ -1303,7 +1303,12 @@ def test_v4_resume_uses_execution_state_and_preserves_waiting_human(monkeypatch,
     )
     assert registry.get_by_thread_id(retry.thread_id).execution_state == "RUNNING"
 
-    assert main.select_run(registry, main.parse_cli_args(["--resume", waiting.thread_id])) == (
+    assert main.select_run(
+        registry,
+        main.parse_cli_args(
+            ["--resume", waiting.thread_id, "--review-reference", "reference.json"]
+        ),
+    ) == (
         waiting.thread_id,
         False,
     )

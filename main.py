@@ -297,16 +297,19 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
         or args.topic_num != parser.get_default("topic_num")
     ):
         parser.error("v4 review operations require only an existing RUN identity")
-    if not review_active and (args.review_intent or args.review_reference):
-        parser.error("--review-intent/--review-reference require a v4 review operation")
+    resume_with_reference = args.resume not in (None, "") and bool(args.review_reference)
+    if not review_active and args.review_intent:
+        parser.error("--review-intent requires --review-submit")
+    if not review_active and args.review_reference and not resume_with_reference:
+        parser.error("--review-reference requires --review-verify or an explicit --resume RUN")
     if args.review_submit and not args.review_intent:
         parser.error("--review-submit requires --review-intent")
     if args.review_verify and not args.review_reference:
         parser.error("--review-verify requires --review-reference")
     if args.review_intent and not args.review_submit:
         parser.error("--review-intent is valid only with --review-submit")
-    if args.review_reference and not args.review_verify:
-        parser.error("--review-reference is valid only with --review-verify")
+    if args.review_reference and not (args.review_verify or resume_with_reference):
+        parser.error("--review-reference is valid only with --review-verify or --resume RUN")
     if args.domain and args.subdomain:
         profile = get_domain_profile(args.domain)
         if args.subdomain not in profile.allowed_subdomains:
@@ -572,6 +575,10 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
             run = registry.get_by_run_id(int(args.resume))
         if run is None:
             raise RunRegistryError(f"找不到要恢复的任务：{args.resume}")
+        if run.execution_state == "WAITING_HUMAN" and not args.review_reference:
+            raise RunRegistryError(
+                "WAITING_HUMAN v4 resume requires --review-reference reference.json"
+            )
         _prepare_run_for_resume(registry, run)
         return run.thread_id, False
     runs = registry.list_resumable()
@@ -611,6 +618,23 @@ def _resolve_run(registry: RunRegistry, ref: str) -> AgentRun | None:
     if run is None and ref.isdigit():
         run = registry.get_by_run_id(int(ref))
     return run
+
+
+def _read_v4_review_reference(path: str | Path):
+    """Load one canonical external Human Review reference for resume."""
+
+    from src.schemas.v4.content import canonical_json_v4
+    from src.schemas.v4.review import HumanReviewDecisionReferenceV4
+
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        return HumanReviewDecisionReferenceV4.model_validate_json(
+            canonical_json_v4(payload).encode("utf-8")
+        )
+    except (OSError, UnicodeError, TypeError, ValueError) as error:
+        raise RunRegistryError(
+            "v4 review decision reference is unreadable or malformed"
+        ) from error
 
 
 def run_v4_review_cli(
@@ -1174,7 +1198,7 @@ def stream_graph_until_stop(
                         print(
                             "v4 人工审核已就绪：先用 --review-show 查看 "
                             f"(index: {index})，再 --review-submit 提交决定，"
-                            f"最后 --resume {thread_id} 继续。"
+                            f"最后用 --resume {thread_id} --review-reference reference.json 继续。"
                         )
                         v4_review_wait = True
                         break
@@ -1300,6 +1324,26 @@ def main():
             workflow_version=workflow_context.workflow_version,
         )
         checkpoint_loaded = True
+
+        waiting_human = (
+            workflow_context.workflow_version == "llm_scene_v4"
+            and tuple(current_state.next) == ("human_review",)
+        )
+        if waiting_human and not args.review_reference:
+            raise RunRegistryError(
+                "WAITING_HUMAN v4 resume requires --review-reference reference.json"
+            )
+        if args.review_reference:
+            if not waiting_human or args.resume in (None, ""):
+                raise RunRegistryError(
+                    "--review-reference requires an explicit WAITING_HUMAN v4 --resume RUN"
+                )
+            review_reference = _read_v4_review_reference(args.review_reference)
+            run_input = Command(
+                resume={
+                    "review_reference": review_reference.model_dump(mode="json"),
+                }
+            )
 
         if args.thread_id:
             backfill_legacy_run(registry, thread_id, current_state)
