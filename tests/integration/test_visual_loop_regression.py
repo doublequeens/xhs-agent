@@ -270,6 +270,12 @@ def _patch_visual_model(monkeypatch, model) -> None:
     monkeypatch.setattr(graph_module, "_get_visual_model", lambda: model)
     # Reset the cached singleton so a prior build doesn't survive.
     monkeypatch.setattr(graph_module, "_VISUAL_MODEL", model)
+    # The legacy graph's asset-resolver wrapper also eagerly constructs its
+    # image provider before invoking the resolver fake. Keep that seam offline.
+    monkeypatch.setattr(
+        "src.visual_ai.get_image_generation_provider",
+        lambda: _NullImageGenerationProvider(),
+    )
 
 
 class _NullModel:
@@ -277,6 +283,13 @@ class _NullModel:
 
     def generate_json(self, *args, **kwargs):  # pragma: no cover - never called
         raise AssertionError("null model should not be invoked")
+
+
+class _NullImageGenerationProvider:
+    """Image-provider sentinel for real-graph tests with resolver fakes."""
+
+    def generate(self, *args, **kwargs):  # pragma: no cover - never called
+        raise AssertionError("null image provider should not be invoked")
 
 
 # ---------------------------------------------------------------------------
