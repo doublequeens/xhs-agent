@@ -671,6 +671,21 @@ class _NullModel:
         raise AssertionError("golden fakes must not invoke the visual model")
 
 
+class _NullImageGenerationProvider:
+    """Sentinel provider for the legacy graph's eager resolver wrapper.
+
+    The golden harness replaces the resolver node itself, so image generation
+    must never be reached.  ``src.graph`` still constructs the provider before
+    invoking that fake; keeping this provider inert makes that setup explicit
+    and prevents an accidental network/model call from the offline fixtures.
+    """
+
+    def generate(self, *args, **kwargs):  # pragma: no cover - never called
+        raise AssertionError(
+            "golden fakes must not invoke the image generation provider"
+        )
+
+
 def _passthrough(_state, **_kwargs):
     return {}
 
@@ -804,6 +819,13 @@ class GoldenHarness:
         # ever built.
         monkeypatch.setattr(graph_module, "_get_visual_model", lambda: _NullModel())
         monkeypatch.setattr(graph_module, "_VISUAL_MODEL", _NullModel())
+        # The legacy graph's asset-resolver wrapper eagerly constructs the
+        # generation provider before invoking the scripted resolver fake.  Keep
+        # that construction fully offline even when GEMINI_API_KEY is absent.
+        monkeypatch.setattr(
+            "src.visual_ai.get_image_generation_provider",
+            lambda: _NullImageGenerationProvider(),
+        )
 
         if self.deterministic_render:
             render_fn, page_renderer = make_deterministic_render_fn()
