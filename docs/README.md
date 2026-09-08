@@ -28,12 +28,12 @@
 | Beauty account workflow | `docs/superpowers/specs/2026-07-10-beauty-account-content-workflow-design.md` | — | 已实施 |
 | Run resume registry | `docs/superpowers/specs/2026-07-13-run-resume-registry-design.md` | `docs/superpowers/plans/2026-07-13-run-resume-registry.md` | 已实施 |
 | Editorial carousel | `docs/superpowers/specs/2026-07-13-editorial-carousel-workflow-design.md` | `docs/superpowers/plans/2026-07-14-editorial-carousel-workflow.md` | 已实施 |
-| Adaptive six-template content workflow | `docs/superpowers/specs/2026-07-16-adaptive-six-template-content-workflow-design.md` | `docs/superpowers/plans/2026-07-16-adaptive-six-template-content-workflow.md` | 已实施（已被 llm_scene_v3 取代） |
+| Adaptive six-template content workflow | `docs/superpowers/specs/2026-07-16-adaptive-six-template-content-workflow-design.md` | `docs/superpowers/plans/2026-07-16-adaptive-six-template-content-workflow.md` | 历史实施记录（先后被 v3、v4 取代） |
 | LLM-directed dynamic visual production | `docs/superpowers/specs/2026-07-31-llm-directed-dynamic-visual-production-design.md` | `docs/superpowers/plans/2026-07-31-llm-directed-dynamic-visual-production.md` | 历史实施记录（已由 `llm_scene_v4` 取代） |
 | Constrained hybrid visual production v4 | `docs/superpowers/specs/2026-08-20-llm-scene-v4-visual-production-design.md` | `docs/superpowers/plans/2026-08-20-llm-scene-v4-visual-production.md` | 已实施；当前新 run 唯一生产路径为 `llm_scene_v4`。G4 比较战役未执行/未通过，项目所有者已授权无 comparative baseline 直接切换 |
 | LLM timeout and retry guard | `docs/superpowers/specs/2026-07-22-llm-timeout-retry-guard-design.md` | `docs/superpowers/plans/2026-07-22-llm-timeout-retry-guard.md` | 已实施 |
 | Modern editorial integration tests | `docs/superpowers/specs/2026-07-22-modernize-stale-editorial-integration-tests-design.md` | `docs/superpowers/plans/2026-07-22-modernize-stale-editorial-integration-tests.md` | 已实施 |
-| Project documentation | `docs/superpowers/specs/2026-07-15-project-documentation-design.md` | `docs/superpowers/plans/2026-07-15-project-documentation.md` | 当前任务 |
+| Project documentation | `docs/superpowers/specs/2026-07-15-project-documentation-design.md` | `docs/superpowers/plans/2026-07-15-project-documentation.md` | 已实施；当前文档已同步 v4-only production cutover |
 | Project documentation governance | — | `docs/superpowers/plans/2026-07-15-project-documentation-governance.md` | 历史实施记录 |
 
 历史 spec/plan 用于理解设计原因；修改某个子系统时再读取对应记录。没有“当前 active plan”时，不得从历史 plan 的未勾选项推断待办。

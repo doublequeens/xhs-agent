@@ -39,11 +39,11 @@ outputs/publish/<date>-<run_id>-<title>/
 
 素材解析（`src/asset_resolver/`）按 `AssetDirective` 执行允许的来源策略（`licensed_search`/`llm_generation`/`search_then_generate`/`generate_then_search`/`none`），先在受控事务目录中创建 pending candidate 和元数据，再进入安全审核。任何 provider 素材在改变 catalog 或迁移为 approved 前，都必须验证 provider identity、URL/路径要求、目录 containment、no-follow 约束、事务绑定和字节哈希。审批记录要绑定 directive/page/run/素材指纹和安全决定，不能只凭文件名信任。搜索 provider 是 Pexels/Unsplash；图片生成走 Gemini `gemini-3.1-flash-image`（Developer API `GEMINI_API_KEY`、`GEMINI_VISUAL_MODEL`）。
 
-外部素材事务必须保留主异常；清理、回滚或 durability 确认失败时，要保留 recovery journal/backup 路径和可恢复证据，不能用清理异常覆盖最初失败原因。pending/rejected/approved 状态共同构成素材信任边界：只有 `security_status=approved` 的素材能进入 renderer，`human_decision` 在整套 Human Review 前保持 pending。required 素材全部失败时中断任务并保留 recovery evidence；optional 全部失败时回 Design Reviser 生成无图版本。
+外部素材事务必须保留主异常；清理、回滚或 durability 确认失败时，要保留 recovery journal/backup 路径和可恢复证据，不能用清理异常覆盖最初失败原因。pending/rejected/approved 状态共同构成素材信任边界：只有 `security_status=approved` 的素材能进入 renderer，`human_decision` 在整套 Human Review 前保持 pending。required directive 无法解析时中断当前候选并保留 recovery evidence；optional directive 无法解析时记入 `unresolved_optional_assets`，下游 layout 不得引用其不存在的字节。
 
 ## 故障处理
 
-普通超时或人工审核暂停应通过 run registry 和 `--resume` 继续，不要删除 checkpoint、run registry 或素材恢复记录。视觉阶段的 `VisualProductionInterrupted`（Design Plan QA 或 Render QA 连续失败达到上限）也会 checkpoint，允许 `--resume`。遇到发布导出异常，先读取审计与 recovery 证据，再决定是否重试；不要直接覆盖已生成的 canonical 文件或把未审核外部素材复制进最终 images 目录。
+普通超时或人工审核暂停应通过 run registry 和 `--resume` 继续，不要删除 checkpoint、run registry 或素材恢复记录。typed revision 候选耗尽时抛出的 `VisualExecutionInterrupted` 会保留 checkpoint；恢复后 revision history 和失败预算不重置。`WAITING_HUMAN` 必须携带经验证的 `--review-reference`，不能当作普通中断绕过审核。遇到发布导出异常，先读取审计与 recovery 证据，再决定是否重试；不要直接覆盖已生成的 canonical 文件或把未审核外部素材复制进最终 images 目录。
 
 ## llm_scene_v4 持久化（当前生产）
 
@@ -53,15 +53,17 @@ v4 视觉工件以 `ArtifactPaths`（`<base>/<run_id>/<candidate_id>/<revision_i
 
 ### Attempt Ledger 与网关
 
-所有 v4 结构化/图像/审美请求经过唯一 `VisualLLMGateway`：单层重试、可取消、有界执行；`AttemptLedger`（append-only，存 `data/agent_runs.sqlite` 同库）记录每次尝试的状态/时延/结果指纹。失败预算（同一 revision fingerprint 重复次数）持久在图状态：v4 `--resume` 不重置失败计数；v3 的复位行为冻结不变。
+所有 v4 结构化/图像/审美请求经过唯一 `VisualLLMGateway`：单层重试、可取消、有界执行；`AttemptLedger`（append-only，存 `data/agent_runs.sqlite` 同库）记录每次尝试的状态/时延/结果指纹。失败预算（同一 revision fingerprint 重复次数）持久在图状态，v4 `--resume` 不重置失败计数。
 
 ### Review Workspace 与 review CLI
 
-`review/` 是不可变评估树（HTML 索引、页面对比、素材证据、Q0–Q4 报告），发布前先在 staging 验证再原子提升；外部授权引用 `ReviewWorkspaceReferenceV4` 持久在图 state，`review-anchor.json` 绑定完整树指纹。本地 review CLI（`--review-show/--review-submit/--review-verify`）是 graph-free 只读 checkpoint loader：以 `mode=ro` 打开 `checkpoints.sqlite`（不 setup、不缓存连接、成功与异常路径都关闭；崩溃写者的 WAL 保持字节不动），从 channel values canonical 重验证全部合同（LangGraph 序列化会把合同重建为半成品）并只经 checkpoint 携带的外部引用加载 workspace。决定以 append-only `human-review-decision.json` 落在 revision 目录外。`WAITING_HUMAN` 恢复必须把 `--review-verify` 得到的同一个 reference 传给 `--resume RUN --review-reference reference.json`；生产 Human Review 重开该记录并校验当前 mutable intent，不重复追加决定。
+`review/` 是不可变评估树（HTML 索引、页面对比、素材证据、Q0–Q4 报告），发布前先在 staging 验证再原子提升；外部授权引用 `ReviewWorkspaceReferenceV4` 持久在图 state，`review-anchor.json` 绑定完整树指纹。本地 review CLI（`--review-materialize/--review-show/--review-submit/--review-verify`）是 graph-free checkpoint 入口：它以 `mode=ro` 打开 `checkpoints.sqlite`（不 setup、不缓存连接、成功与异常路径都关闭；崩溃写者的 WAL 保持字节不动），从 channel values canonical 重验证全部合同，并只经 checkpoint 携带的外部引用加载 workspace。
+
+`review/decision.json` 是可变 UI intake，不是终局信任根。`--review-submit` 先将验证后的 canonical intent 以 no-replace 方式封存到 revision root 下的 `human-review-intent.json`，再追加单一 `human-review-decision.json`；两者都位于不可变 `review/` 树之外。相同 intent 可安全重试封存后、决定追加前的崩溃窗口；不同或并发的终局 intent 会在覆盖既有证据前 fail-closed。`WAITING_HUMAN` 恢复必须把同一个 reference 传给 `--resume RUN --review-reference reference.json`；生产 Human Review 重开 sealed intent、append-only 决定和所有绑定字节，不重复追加决定。
 
 ### v4 发布包与 shadow 隔离
 
-production 终端导出（`src/publishing/v4_artifacts.py`）：与 v3 相同的十个合同文件名 + `publish-attestation.json`，目录 `<date>-<run_id>-<title>`（按 run 身份命名，v3/v4 包互不覆盖）；导出时重验 Final Guard、Q0–Q3 聚合与每个页面/contact/素材字节。shadow bundle（`src/publishing/shadow_artifacts.py`）只写 `outputs/shadow/<date>-shadow-<run>-<revision>/`：合同 + 页面 + `shadow-manifest.json`（`run_mode=shadow`、`publishable=false`），永不携带发布 attestation，永不触碰 `outputs/publish/`、`data/xhs_memory.db` 或 `data/chroma`。
+production 终端导出（`src/publishing/v4_artifacts.py`）写入十个 canonical 合同文件 + `publish-attestation.json`，目录为 `<date>-<run_id>-<title>`；导出时重验 Final Guard、Q0–Q3 聚合与每个页面/contact/素材字节。shadow bundle（`src/publishing/shadow_artifacts.py`）只写 `outputs/shadow/<date>-shadow-<run>-<revision>/`：合同 + 页面 + `shadow-manifest.json`（`run_mode=shadow`、`publishable=false`），永不携带发布 attestation，永不触碰 `outputs/publish/`、`data/xhs_memory.db` 或 `data/chroma`。
 
 ### 版本选择、发布门与回滚
 

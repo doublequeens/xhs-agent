@@ -8,15 +8,15 @@
 
 - 根据 domain、subdomain 和 focus keyword 生成面向明确人群的内容选题。
 - 通过记忆和可选证据检索减少重复，执行内容与合规策略检查。
-- 把规范文案原子化为不可变 `ContentAtomSet`，再由 Visual Director 决定分页、art direction 和素材需求。
+- 把规范文案原子化为不可变 `ContentAtomSetV4` 并建立 `ContentLock`，再由语义建模和视觉作者化决定分页、art direction 与素材需求。
 - 解析外部素材（Pexels/Unsplash 搜索、Gemini 图像生成），绑定 provider、许可、路径、哈希和事务证据。
-- 由 Page Designer 生成 scene graph，经 Design Plan QA、通用 scene→HTML 编译器和 Render QA 输出 5–18 张 1080×1440 PNG 和 contact sheet。
+- 由 `composition_planning` 选择类型化 Composition Grammar，`layout_compiler` 确定性生成 scene graph，经 Q2 Design Plan QA、通用 scene→HTML 编译器和 Q3 Render QA 输出 5–18 张 1080×1440 PNG 和 contact sheet。
 - Visual Critic 做多模态审美复核，最多自动修订两轮。
 - 在 Human Review 暂停，允许人工批准、按现代 schema 编辑可见文字、替换图片或反馈设计。
 - 运行 Final Guard，导出含 10 个合同 JSON + PNG + `publish-attestation.json` 的本地发布包。
 - 通过 checkpoint 与 run registry 支持超时或进程中断后的恢复。
 
-Visual Director 的分页范围是 5–18 页，由文案决定，**不再是固定 5–7 页**；六个 family（`pink_red`、`deep_teal`、`soft_pink`、`coral_impact`、`green_catalog`、`white_quote`）是参考视觉 DNA，不是固定页面模板。图片中不会自动加入“AI 生成”“示意图”“仅供参考”或任何免责声明；AI provenance 仅写入内部 manifest。
+v4 视觉作者化的分页范围是 5–18 页，由文案决定，**不是固定 5–7 页**；六个 family（`pink_red`、`deep_teal`、`soft_pink`、`coral_impact`、`green_catalog`、`white_quote`）是参考视觉 DNA，不是固定页面模板。图片中不会自动加入“AI 生成”“示意图”“仅供参考”或任何免责声明；AI provenance 仅写入内部 manifest。
 
 ## 安装
 
@@ -95,7 +95,7 @@ python main.py --thread-id <thread_id>  # non-human-waiting recovery
 - [编辑图文契约](docs/architecture/editorial-contracts.md)
 - [持久化、素材与发布安全](docs/architecture/persistence-and-assets.md)
 
-Human Review 是显式中断，统一在所有硬 QA 和审美复核完成后进行一次。v4 不再使用交互式 `yes`/`edit`/`no` 问卷：先用本地 graph-free review CLI 查看 workspace，再提交 bounded intent，保存 append-only decision reference，最后以 `--resume RUN --review-reference reference.json` 通过生产图恢复。可见文字编辑会清除全部视觉合同，重新经过现代 schema、R2、assembler 和 content_atomizer。设计反馈走 Design Reviser；图片替换走 asset_resolver 重新解析并重做下游 QA。Final Guard 仍会在人工审核之后再次检查，硬 QA 永远不能被强制放行。
+Human Review 是显式中断，统一在所有硬 QA 和审美复核完成后进行一次。v4 不再使用交互式 `yes`/`edit`/`no` 问卷：先用本地 graph-free review CLI 物化并查看 workspace，再提交 bounded intent，保存 append-only decision reference，最后以 `--resume RUN --review-reference reference.json` 通过生产图恢复。可见文字编辑会清除 atoms 和全部 v4 下游合同，重新经过 R2、assembler 和 content_atomizer。设计反馈走 typed revision；图片替换走 asset_resolver 重新解析并重做下游 QA。Final Guard 仍会在人工审核之后再次检查，硬 QA 永远不能被强制放行。
 
 ## 恢复中断任务
 
@@ -137,15 +137,16 @@ outputs/publish/<date>-<run_id>-<title>/
 
 ```bash
 # v4 人工审核（WAITING_HUMAN 后的本地 review CLI，graph-free）
+python main.py --review-materialize <run>
 python main.py --review-show <run>
-python main.py --review-submit <run> --review-intent intent.json
+python main.py --review-submit <run> --review-intent intent.json > reference.json
 python main.py --review-verify <run> --review-reference reference.json
 python main.py --resume <run> --review-reference reference.json
 ```
 
-v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 追加 append-only 决定记录并绑定全部合同/页面/素材字节哈希，`--review-verify` 重开决定与字节验证，随后必须把同一个 reference 文件传给 `--resume`，由 Human Review 重开既有记录并继续正常路由，不会重复追加决定。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
+v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 先封存不可变 `human-review-intent.json`，再追加单一的 `human-review-decision.json`，两者位于 revision root 而不在可变的 review 树内。该命令向 stdout 输出 decision reference，因此示例将它保存为 `reference.json`。相同 intent 可在“已封存、尚未追加决定”的崩溃窗口安全重试；不同或并发的终局 intent 会 fail-closed，不会覆盖先前记录。`--review-verify` 重开决定、封存 intent 和所有绑定字节，随后必须把同一个 reference 文件传给 `--resume`。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
 
-本次 cutover 不声称 G4 比较战役已执行或通过：G4 仍是另行授权的 shadow 比较工作，当前没有 comparative baseline。项目所有者已授权直接切换到 v4；v3 物理代码、旧 checkpoint 迁移边界和 v3-only 测试的退休是后续独立计划。
+G5 生产 cutover 已完成：新 run 只能创建 v4，实际 Human Review 恢复、Final Guard、SQLite/Chroma 持久化和发布导出已经 clean-room 验证。这不代表 G4 比较战役已执行或通过：G4 仍是另行授权的 shadow 比较工作，当前没有 comparative baseline。项目所有者已授权直接切换到 v4；v3 物理代码、旧 checkpoint 迁移边界和 v3-only 测试的退休是后续独立计划。
 
 ### 紧急停止与 v4 回滚
 

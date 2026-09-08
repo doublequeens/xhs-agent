@@ -33,11 +33,11 @@ domain_router -> domain_confirmation -> memory_retriever
 - **Q4 Visual Critic 失败 → typed revision**：`visual_critic` 是多模态审美复核。失败回到对应 producing node；候选耗尽时带 `visual_needs_attention` 进入 Human Review，并保留问题和评分。
 - **Human Review 路由**：人工决定只能进入 Final Guard、重新修订、素材重新解析或 R2；硬 QA、Human Review 和 Final Guard 的边界不允许被强制放行。
 
-`design_plan_qa` 和 `render_qa` 是硬 QA，失败永远不能强制放行，也不能回退旧 renderer。瞬时 Chromium/截图错误可以对同一 plan 原样重试一次；确定性设计错误必须回到 `design_reviser`。
+`design_plan_qa` 和 `render_qa` 是硬 QA，失败永远不能强制放行，也不能回退旧 renderer。瞬时 Chromium/截图错误可以对同一个已绑定 plan 原样重试一次；确定性错误经统一 `revision` 节点规范化为 typed failure，再回到对应 producing node。
 
 ## 运行和恢复
 
-`main.py` 使用 `data/agent_runs.sqlite` 展示可恢复任务，并以 `thread_id` 读取 `checkpoints.sqlite` 中的 LangGraph 状态。运行中断、等待审核或进程异常后，可以通过 `python main.py --resume` 选择任务，也可以用 run ID 或 thread ID 指定恢复。每个动态视觉合同（`ContentAtomSet`、`VisualDirectionPlan`、`AssetManifest`、`CarouselDesignPlan`、`DesignPlanQAResult`、`RenderManifest`、`RenderQAResult`、`VisualCritique`、Human Review 决定）成功生成后立即 checkpoint；恢复时从最后一个完整且哈希一致的合同继续，不重复已完成的下载或图片生成事务。
+`main.py` 使用 `data/agent_runs.sqlite` 展示可恢复任务，并以 `thread_id` 读取 `checkpoints.sqlite` 中的 LangGraph 状态。运行中断、等待审核或进程异常后，可以通过 `python main.py --resume` 选择普通可恢复任务，也可以用 run ID 或 thread ID 指定恢复。`WAITING_HUMAN` 是例外：必须使用显式 `--resume RUN --review-reference reference.json`。v4 的类型化合同、revision history 和失败预算随图状态 checkpoint；每个消费边界会从 canonical JSON 重建并重算哈希，而不仅信任序列化后的对象类型。素材下载、生成和渲染字节依赖 revision 目录中的事务证据与 SHA-256 绑定恢复。
 
 新 run 只创建 `llm_scene_v4` production 身份。设置环境变量
 `XHS_AGENT_DISABLE_NEW_RUNS=1` 可执行紧急停止；主程序会在生成 thread ID 或写入
@@ -50,15 +50,15 @@ registry 行之前拒绝 `--new`、交互式 `n` 和无可恢复任务时的自�
 
 ## 输出边界
 
-终端导出会在 `outputs/publish/<date>-<domain>-<title>/` 下创建本地发布包：10 个合同 JSON（content atoms、visual direction、asset manifest、design plan、design plan QA、render manifest、render QA、visual critique、content lock、final policy attestation）、`pages/*.png`、`contact-sheet.png` 和 `publish-attestation.json`。导出采用 staging + 原子提升，不覆盖已存在的 canonical 包。输出供人工发布和复核，不包含对小红书平台的自动登录、上传或发布动作。
+终端导出会在 `outputs/publish/<date>-<run_id>-<title>/` 下创建本地发布包：10 个 canonical 合同 JSON（content atoms、visual direction、asset manifest、design plan、design plan QA、render manifest、render QA、visual critique、content lock、final policy attestation）、`pages/*.png`、`contact-sheet.png` 和 `publish-attestation.json`。导出前会重开 Final Guard、Human Review 决定和页面/contact/素材字节并重算哈希；导出采用 staging + 原子提升，不覆盖已存在的 canonical 包。输出供人工发布和复核，不包含对小红书平台的自动登录、上传或发布动作。
 
 ## 动态视觉生产（llm_scene_v4）
 
 视觉阶段把设计权交给 LLM，同时保留内容锁、结构化 schema、素材安全、确定性 QA、Chromium 渲染、最终人工审核和本地发布边界。关键产品决策：
 
 - **六个 family 是参考视觉 DNA，不是固定页面模板**：`pink_red`、`deep_teal`、`soft_pink`、`coral_impact`、`green_catalog`、`white_quote`。一套 carousel 只选一个 family；每页可在该 family 内自由改变构图、颜色比例、留白、装饰和信息密度。`FamilyStyleProfile` 只描述视觉情绪、色相/明度/饱和度范围、字体角色、装饰语言和参考图，不包含固定 DOM、坐标、archetype layout 或可执行模板代码。
-- **Visual Director 主导分页**：一次性输出 `VisualDirectionPlan`，包含唯一 family、5–18 页 `page_count`、整套 art direction、每页目的/密度/视觉任务、页面节奏和每页 `AssetDirective`。页数由内容决定，**不是固定 5–7 页**；六套参考样张的页数不构成生产约束。
-- **通用 scene→HTML 编译器**：`generic_scene_renderer` 把合法 scene graph（`text`/`image`/`shape`/`line`/`icon` 原语）编译成受控 HTML/CSS，再用 Chromium 生成 1080×1440 PNG 和 contact sheet。只有一个编译器，**没有 family-specific 布局分支**，也不会根据内容类型私自选择固定版式。
+- **语义建模 + 视觉作者化主导分页**：`semantic_modeling` 建立 `SemanticContentModelV4`，`visual_authoring` 一次性输出 `CarouselNarrativeV4`、`PageBriefSetV4` 和 `VisualDirectionPlanV4`，包含唯一 family、5–18 页、整套 art direction、每页目的/密度/视觉任务、页面节奏和素材 directive。页数由内容决定，**不是固定 5–7 页**。
+- **Composition Grammar + 通用 scene→HTML 编译器**：`composition_planning` 为每页选择八种 grammar 之一，`layout_compiler` 用确定性 solver 生成合法 scene graph（`text`/`image`/`shape`/`line`/`icon` 原语）；`generic_scene_renderer` 编译成受控 HTML/CSS，再用 Chromium 生成 1080×1440 PNG 和 contact sheet。只有一个编译器，**没有 family-specific 布局分支**。
 - **素材搜索 + 生成**：`asset_resolver` 按 `AssetDirective` 执行 `licensed_search`/`llm_generation`/`search_then_generate`/`generate_then_search`/`none` 策略；图片生成走 Gemini `gemini-3.1-flash-image`（Developer API `GEMINI_API_KEY`、`GEMINI_VISUAL_MODEL`）。
 - **AI 来源仅内部**：生成模型、prompt 和 AI provenance 只写入 `AssetManifestItem.internal_provenance`，**绝不进入页面可见文字或 PNG**；用户在上传平台时统一完成 AI 内容标注。
 - **图片不携带免责声明**：图片中不得自动加入“AI 生成”“示意图”“仅供参考”或任何合规/免责声明文字。
@@ -123,23 +123,22 @@ assembler -> content_atomizer -> content_lock_builder
 v4 的 Human Review 中断后，主程序把 run 标记为 `WAITING_HUMAN` 并提示使用本地 review CLI（graph-free，只读 checkpoint）：
 
 ```bash
+python main.py --review-materialize <run>  # 从 checkpoint 物化/验证 workspace
 python main.py --review-show <run>      # 打印 review/index.html 的 file:// URI
-python main.py --review-submit <run> --review-intent intent.json   # 追加 append-only 决定
+python main.py --review-submit <run> --review-intent intent.json > reference.json
 python main.py --review-verify <run> --review-reference reference.json  # 重开全部字节验证
 python main.py --resume <run> --review-reference reference.json  # 通过既有决定恢复图
 ```
 
 `WAITING_HUMAN` v4 resume 必须显式携带同一个外部 reference 文件；主程序在恢复前
-拒绝缺少 reference 的选择。Human Review 会重开并验证 append-only 决定、当前 mutable
-intent 及其 action-specific payload/hash（包括 asset rejection 与 visible-copy result），
-然后生成普通 route/state patch，不会第二次追加决定。无人工等待的 v4 中断仍可按普通
+拒绝缺少 reference 的选择。`review/decision.json` 只是可变 UI intake，不是授权根；提交边界先以 no-replace 方式封存 revision root 下的 `human-review-intent.json`，再追加唯一的 `human-review-decision.json`。恢复时 Human Review 会重开决定、封存 intent 和 action-specific payload/hash（包括 asset rejection 与 visible-copy 结果），然后生成普通 route/state patch，不会第二次追加决定。无人工等待的 v4 中断仍可按普通
 `--resume`/`--thread-id` 恢复。
 
 shadow 评估只能由受控离线工具创建；正常生产 CLI 不提供 `--campaign` 或跨版本派生参数。
 
 ### 发布门与回滚
 
-- **G0** 基线 fixture replay / v3 恢复 / shadow 隔离；**G1** timeout/retry/resume/crash 注入；**G2** 三 Grammar 真实渲染过全部硬 QA；**G3** 已知坏页被拦截、已审核字节即发布字节；**G4** shadow 盲评（≥10 主题约 80 页、≥80% better-or-equal、零 critical 回归、尝试/修订/时延预算内，阈值预声明在 `tests/fixtures/llm_scene_v4/quality_manifest.json` 且调用方不可放宽）；**G5** 文档、回滚演练与全套验证。G0–G3 已离线通过；G4 未执行、未通过，本次直接 cutover 由项目所有者授权且没有 comparative baseline；G5 只记录当前 v4 边界和 clean-room 证据。
+- **G0** 基线 fixture replay / legacy 隔离 / shadow 隔离；**G1** timeout/retry/resume/crash 注入；**G2** Composition Grammar 真实渲染过硬 QA；**G3** 已知坏页被拦截、已审核字节即发布字节；**G4** shadow 盲评（≥10 主题、≥75 页、≥80% better-or-equal、零 critical 回归、尝试/修订/时延预算内，阈值预声明在 `tests/fixtures/llm_scene_v4/quality_manifest.json` 且调用方不可放宽）；**G5** v4-only 入口、Human Review 恢复、现有 SQLite/Chroma schema 兼容、发布导出、文档、回滚演练和全套验证。G0–G3 已离线通过；G4 未执行、未通过，本次直接 cutover 由项目所有者授权且没有 comparative baseline；G5 已完成并有 clean-room 和全套离线测试证据。
 - **回滚**：先设置 `XHS_AGENT_DISABLE_NEW_RUNS=1`，保留并继续处理已有 v4 checkpoint；再部署上一个已验证的 v4 release（或恢复本次 v4 release 的默认选择器）。回滚只影响未来新 run，已有 v4 checkpoint 继续用 v4 图恢复。回滚**绝不切换到 `llm_scene_v3`**，不删除或迁移状态；恢复新 run 前须在临时 registry/checkpoint 上完成 `--new` 被拒绝、`--runs` 可用和 v4 resume 可用的离线演练。
 
 v3 graph/nodes/contracts 的物理删除、旧 checkpoint 迁移边界的清理和 v3-only tests 的退休不属于本次 cutover；这些是独立的后续计划。
