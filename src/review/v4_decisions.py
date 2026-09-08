@@ -3,9 +3,9 @@
 The review page's ``decision.json`` is mutable intake.  This module is the
 only boundary that can turn that intent into a terminal decision record.  It
 revalidates the externally-authorized workspace, recomputes the deterministic
-Q0-Q3 source seam, derives rendered asset bytes and all hashes, then appends a
-single no-replace decision record beside (never inside) the immutable review
-workspace.
+Q0-Q3 source seam, derives rendered asset bytes and all hashes, seals the
+validated intent beside the revision, then appends a single no-replace
+decision record beside (never inside) the immutable review workspace.
 """
 
 from __future__ import annotations
@@ -57,6 +57,7 @@ from src.visual_runtime.artifact_identity import (
     _lease_context,
     _open_absolute_directory,
     read_verified_artifact_snapshot,
+    read_verified_artifact_snapshot_at,
     revalidate_artifact_paths,
     resolve_artifact_paths,
     ArtifactIdentity,
@@ -86,6 +87,7 @@ HumanReviewRouteV4 = Literal[
 ]
 
 _DECISION_RECORD = "human-review-decision.json"
+_SEALED_INTENT_RECORD = "human-review-intent.json"
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _VISIBLE_COPY_FIELDS = frozenset(
     {
@@ -165,6 +167,10 @@ def _sha(raw: bytes) -> str:
 
 def _canonical_decision_bytes(decision: HumanReviewDecisionV4) -> bytes:
     return canonical_json_v4(decision.model_dump(mode="json")).encode("utf-8")
+
+
+def _canonical_intent_bytes(intent: HumanReviewIntentV4) -> bytes:
+    return canonical_json_v4(intent.model_dump(mode="json")).encode("utf-8")
 
 
 def _identity(value: object, name: str) -> str:
@@ -542,6 +548,105 @@ def _decision_from_intent(
         visible_copy_result_sha256=visible_result_hash,
     )
     return decision, edited_package, visible_result_hash
+
+
+def _seal_review_intent(paths: ArtifactPaths, intent: HumanReviewIntentV4) -> None:
+    """Publish one canonical intent sidecar without replacing prior bytes.
+
+    The mutable ``review/decision.json`` file remains a UI intake surface, but
+    it is not a terminal trust root.  The sidecar lives directly under the
+    revision root so it is outside the mutable workspace tree and is published
+    with the same descriptor-relative, no-follow guarantees as the decision
+    record.  A retry may observe an identical sidecar (for example after a
+    crash between this write and the decision append); any different bytes are
+    rejected before mutable intake or terminal state can change.
+    """
+
+    raw = _canonical_intent_bytes(intent)
+    try:
+        checked_paths = revalidate_artifact_paths(paths)
+        with _lease_context(
+            _open_absolute_directory(checked_paths.revision_root, create=False)
+        ) as lease:
+            lease.assert_intact()
+            try:
+                _atomic_write_at(
+                    lease.fd,
+                    (_SEALED_INTENT_RECORD,),
+                    raw,
+                    replace_existing=False,
+                )
+            except ArtifactBindingError:
+                # A prior submitter may have won the no-replace race. Reopen
+                # below and accept it only when its bytes are exact. If the
+                # write failed for another reason and no sidecar exists, the
+                # read fails closed and no terminal record can be appended.
+                pass
+            else:
+                lease.assert_intact()
+                return
+            try:
+                existing = read_verified_artifact_snapshot_at(
+                    lease.fd,
+                    (_SEALED_INTENT_RECORD,),
+                    None,
+                )
+            except ArtifactBindingError as error:
+                raise HumanReviewDecisionError(
+                    "sealed human review intent could not be read safely"
+                ) from error
+            lease.assert_intact()
+            if existing.raw != raw:
+                raise HumanReviewDecisionError(
+                    "sealed human review intent differs from the submission"
+                )
+    except HumanReviewDecisionError:
+        raise
+    except (ArtifactBindingError, ArtifactIdentityError, OSError, ValueError) as error:
+        raise HumanReviewDecisionError(
+            "validated review intent could not be sealed before terminal append"
+        ) from error
+
+
+def _read_sealed_review_intent(workspace: ReviewWorkspaceV4) -> HumanReviewIntentV4:
+    """Read and canonically revalidate the immutable terminal-intent sidecar."""
+
+    try:
+        if type(workspace) is not ReviewWorkspaceV4:
+            raise HumanReviewDecisionError(
+                "sealed human review intent requires an exact workspace"
+            )
+        verify_review_workspace(workspace)
+        paths = revalidate_artifact_paths(workspace.artifact_paths)
+        snapshot = read_verified_artifact_snapshot(
+            paths.revision_root / _SEALED_INTENT_RECORD,
+            None,
+            containment_root=paths.revision_root,
+        )
+        try:
+            intent = HumanReviewIntentV4.model_validate_json(snapshot.raw)
+        except Exception as error:
+            raise HumanReviewDecisionError(
+                "sealed human review intent is malformed or forged"
+            ) from error
+        canonical = _canonical_intent_bytes(intent)
+        if snapshot.raw != canonical:
+            raise HumanReviewDecisionError(
+                "sealed human review intent is not canonical"
+            )
+        return intent
+    except HumanReviewDecisionError:
+        raise
+    except (
+        ReviewBindingError,
+        ArtifactBindingError,
+        ArtifactIdentityError,
+        OSError,
+        ValueError,
+    ) as error:
+        raise HumanReviewDecisionError(
+            "sealed human review intent is missing or unsafe"
+        ) from error
 
 
 def _append_decision_record(paths: Any, raw: bytes) -> None:
@@ -1127,19 +1232,19 @@ def _validate_resume_intent(
     *,
     current_package: Mapping[str, Any] | None,
 ) -> tuple[HumanReviewIntentV4, Mapping[str, Any] | None]:
-    """Bind mutable review intake to the already persisted terminal decision."""
+    """Bind the sealed review intent to the persisted terminal decision."""
 
     parsed = _intent(intent)
     if parsed.action != decision.action:
         raise HumanReviewDecisionError(
-            "mutable review intent action differs from the persisted decision"
+            "sealed review intent action differs from the persisted decision"
         )
     expected_rationale = (
         parsed.feedback if parsed.action == "REQUEST_REVISION" else parsed.rationale
     )
     if decision.rationale != expected_rationale:
         raise HumanReviewDecisionError(
-            "mutable review intent rationale differs from the persisted decision"
+            "sealed review intent rationale differs from the persisted decision"
         )
 
     edited_package: Mapping[str, Any] | None = None
@@ -1151,14 +1256,14 @@ def _validate_resume_intent(
         }
         if rejected != set(parsed.asset_ids):
             raise HumanReviewDecisionError(
-                "mutable asset intent differs from the persisted decision"
+                "sealed asset intent differs from the persisted decision"
             )
         for item in decision.asset_decisions:
             expected = "rejected" if item.asset_id in rejected else "approved"
             expected_rationale = parsed.rationale if expected == "rejected" else None
             if item.decision != expected or item.rationale != expected_rationale:
                 raise HumanReviewDecisionError(
-                    "mutable asset intent differs from the persisted decision"
+                    "sealed asset intent differs from the persisted decision"
                 )
     elif parsed.action == "VISIBLE_COPY_EDIT":
         edited_package, payload_sha, result_sha = _visible_copy_edit(
@@ -1170,7 +1275,7 @@ def _validate_resume_intent(
             or decision.visible_copy_result_sha256 != result_sha
         ):
             raise HumanReviewDecisionError(
-                "mutable visible-copy intent differs from the persisted decision"
+                "sealed visible-copy intent differs from the persisted decision"
             )
     return parsed, edited_package
 
@@ -1200,6 +1305,19 @@ def submit_human_review_intent(
             raise HumanReviewDecisionError(
                 "asset rejection names an unused or unrendered asset"
             )
+    decision, edited_package, _ = _decision_from_intent(
+        parsed_intent,
+        inputs,
+        hashes,
+        assets,
+        clock=clock,
+        decision_id_factory=decision_id_factory,
+        current_package=current_package,
+    )
+    # Seal the exact validated intent before touching mutable UI intake or
+    # attempting the no-replace terminal append.  A divergent retry therefore
+    # fails closed without overwriting the original submission's intake.
+    _seal_review_intent(inputs.artifact_paths, parsed_intent)
     try:
         persisted_intent = write_review_intent(workspace, parsed_intent)
     except ReviewBindingError as error:
@@ -1210,15 +1328,6 @@ def submit_human_review_intent(
         raise HumanReviewDecisionError(
             "persisted review intent differs from the validated submission"
         )
-    decision, edited_package, _ = _decision_from_intent(
-        parsed_intent,
-        inputs,
-        hashes,
-        assets,
-        clock=clock,
-        decision_id_factory=decision_id_factory,
-        current_package=current_package,
-    )
     failures = _normalized_failures(parsed_intent, inputs, assets)
     request = _revision_request(failures, inputs, history)
     raw = _canonical_decision_bytes(decision)
@@ -1287,9 +1396,9 @@ def resume_human_review_decision(
     """Resume from one externally referenced, already appended decision.
 
     This path deliberately does not append a second terminal record.  It
-    reopens the immutable record, binds the current mutable intent to it for
-    every action, then builds the same verified route/state patch as the
-    in-process submission path.
+    reopens the immutable record, binds the sealed intent to it for every
+    action, then builds the same verified route/state patch as the in-process
+    submission path.
     """
 
     reference = _revalidate_review_model(
@@ -1298,10 +1407,8 @@ def resume_human_review_decision(
         "resume decision reference",
     )
     decision = read_human_review_decision(workspace, reference)
-    from src.review.v4_workspace import read_review_intent
-
     intent, edited_package = _validate_resume_intent(
-        read_review_intent(workspace),
+        _read_sealed_review_intent(workspace),
         decision,
         current_package=current_package,
     )
