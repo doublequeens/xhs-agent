@@ -270,12 +270,13 @@ def test_main_initial_state_includes_metadata_briefs(monkeypatch, tmp_path):
             provider=None,
         )
 
-    def fake_load_run_state(_graph, _config, initial_state):
+    def fake_load_versioned_run(_graph, _config, initial_state, *, workflow_version):
+        assert workflow_version == "llm_scene_v4"
         captured["initial_state"] = initial_state
         return SimpleNamespace(values={}, next=()), initial_state
 
     monkeypatch.setattr(main.argparse.ArgumentParser, "parse_args", lambda self: fake_parse_args())
-    monkeypatch.setattr(main, "load_run_state", fake_load_run_state)
+    monkeypatch.setattr(main, "load_versioned_run", fake_load_versioned_run)
     monkeypatch.setattr(main, "stream_graph_until_stop", lambda *args, **kwargs: None)
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", tmp_path / "agent_runs.sqlite")
 
