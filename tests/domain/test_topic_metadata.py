@@ -277,6 +277,7 @@ def test_main_initial_state_includes_metadata_briefs(monkeypatch, tmp_path):
 
     monkeypatch.setattr(main.argparse.ArgumentParser, "parse_args", lambda self: fake_parse_args())
     monkeypatch.setattr(main, "load_versioned_run", fake_load_versioned_run)
+    monkeypatch.setattr(main, "_create_v4_graph", lambda: object())
     monkeypatch.setattr(main, "stream_graph_until_stop", lambda *args, **kwargs: None)
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", tmp_path / "agent_runs.sqlite")
 
