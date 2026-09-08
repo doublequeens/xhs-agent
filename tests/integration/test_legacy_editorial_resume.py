@@ -33,6 +33,35 @@ _LEGACY_VISUAL_SUCCESSORS = (
 )
 
 
+class _InertStructuredVisualModel:
+    def generate_json(self, *args, **kwargs):  # pragma: no cover - never called
+        raise AssertionError(
+            "legacy-resume fakes must not invoke the visual model"
+        )
+
+
+class _InertImageGenerationProvider:
+    def generate(self, *args, **kwargs):  # pragma: no cover - never called
+        raise AssertionError(
+            "legacy-resume fakes must not invoke image generation"
+        )
+
+
+def _build_offline_graph(monkeypatch, checkpointer):
+    """Build the legacy graph without constructing Gemini clients."""
+
+    monkeypatch.setattr(graph_module, "_VISUAL_MODEL", _InertStructuredVisualModel())
+    monkeypatch.setattr(
+        "src.visual_ai.get_structured_visual_model",
+        lambda: _InertStructuredVisualModel(),
+    )
+    monkeypatch.setattr(
+        "src.visual_ai.get_image_generation_provider",
+        lambda: _InertImageGenerationProvider(),
+    )
+    return graph_module.create_graph(checkpointer=checkpointer)
+
+
 def _old_checkpoint(checkpointer, config, *, predecessor, successor, values):
     builder = StateGraph(AgentState)
     builder.add_node(predecessor, lambda _state: {})
@@ -139,7 +168,7 @@ def test_legacy_visual_successor_migrates_to_dynamic_v3_and_reenters_atomizer(
             calls["as_node"] = as_node
             return self._real.update_state(cfg, updates, as_node=as_node)
 
-    real_graph = graph_module.create_graph(checkpointer=checkpointer)
+    real_graph = _build_offline_graph(monkeypatch, checkpointer)
     current, run_input = main_module.load_run_state(
         FakeGraph(real_graph), config, {}
     )
@@ -293,7 +322,7 @@ def test_resuming_migrated_checkpoint_runs_content_atomizer_not_old_renderer(
         lambda _state: invoked.append("content_writer") or {"data_writed": True},
     )
 
-    graph = graph_module.create_graph(checkpointer=checkpointer)
+    graph = _build_offline_graph(monkeypatch, checkpointer)
     main_module.load_run_state(graph, config, {})
 
     completed = graph.invoke(None, config=config)
