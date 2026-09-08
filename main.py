@@ -1241,6 +1241,7 @@ def main():
     graph_ready = False
     checkpoint_loaded = False
     review_input_state = {"bound": False}
+    review_reference_failure = False
     try:
         if args.runs:
             for run in registry.list_recent(20):
@@ -1330,6 +1331,7 @@ def main():
             and tuple(current_state.next) == ("human_review",)
         )
         if waiting_human and not args.review_reference:
+            review_reference_failure = True
             raise RunRegistryError(
                 "WAITING_HUMAN v4 resume requires --review-reference reference.json"
             )
@@ -1338,7 +1340,11 @@ def main():
                 raise RunRegistryError(
                     "--review-reference requires an explicit WAITING_HUMAN v4 --resume RUN"
                 )
-            review_reference = _read_v4_review_reference(args.review_reference)
+            try:
+                review_reference = _read_v4_review_reference(args.review_reference)
+            except RunRegistryError:
+                review_reference_failure = True
+                raise
             run_input = Command(
                 resume={
                     "review_reference": review_reference.model_dump(mode="json"),
@@ -1412,7 +1418,9 @@ def main():
                         review_input_failure = (
                             checkpoint_loaded and review_input_state["bound"]
                         )
-                        if review_input_failure:
+                        if review_reference_failure:
+                            failure_state = "WAITING_HUMAN"
+                        elif review_input_failure:
                             failure_state = "WAITING_HUMAN"
                         else:
                             failure_state = (

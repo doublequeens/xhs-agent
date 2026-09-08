@@ -244,7 +244,7 @@ def test_main_entry_review_show_uses_real_loader_without_injection(
 
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", tmp_path / "runs.sqlite")
     monkeypatch.setattr(main, "DEFAULT_CHECKPOINT_PATH", cp)
-    monkeypatch.setattr(main, "create_graph", _forbidden)
+    monkeypatch.setattr(main, "_create_v4_graph", _forbidden)
     monkeypatch.setattr(main, "XHSMemoryManager", _forbidden)
     monkeypatch.setattr(sys, "argv", ["main.py", "--review-show", thread_id])
 
@@ -426,7 +426,7 @@ def test_default_loader_closes_connections_and_never_writes(tmp_path, monkeypatc
             checkpoint_path=cp,
         )
     # A v3 registry row must be rejected before any checkpoint connection opens.
-    registry.create_run("v3-thread")
+    registry.create_run("v3-thread", workflow_version="llm_scene_v3")
     with pytest.raises(main.RunRegistryError, match="llm_scene_v4"):
         main.run_v4_review_cli(
             main.parse_cli_args(["--review-show", "v3-thread"]),

@@ -1545,18 +1545,25 @@ def test_v4_waiting_resume_marks_checkpoint_bootstrap_failure_retryable(monkeypa
     check.close()
 
 
-def test_v4_waiting_resume_preserves_state_only_for_review_input_failure(
+def test_v4_waiting_resume_requires_external_reference_and_preserves_waiting_state(
     monkeypatch, tmp_path
 ):
     main = _load_main(monkeypatch)
     path = tmp_path / "agent_runs.sqlite"
     registry = RunRegistry(path)
-    run = registry.create_run(
-        "v4-waiting-review-input",
+    missing_reference_run = registry.create_run(
+        "v4-waiting-missing-reference",
+        workflow_version="llm_scene_v4",
+        execution_state="WAITING_HUMAN",
+    )
+    invalid_reference_run = registry.create_run(
+        "v4-waiting-invalid-reference",
         workflow_version="llm_scene_v4",
         execution_state="WAITING_HUMAN",
     )
     registry.close()
+    invalid_reference = tmp_path / "invalid-reference.json"
+    invalid_reference.write_text("{}", encoding="utf-8")
 
     state = SimpleNamespace(
         values={
@@ -1566,19 +1573,9 @@ def test_v4_waiting_resume_preserves_state_only_for_review_input_failure(
         next=("human_review",),
     )
 
-    class Interrupt:
-        value = {
-            "kind": "publish_review",
-            "message": "请审核",
-            "publish_package": {"title": "待审核"},
-        }
-
     class FakeGraph:
         def get_state(self, _config):
             return state
-
-        def stream(self, *_args, **_kwargs):
-            yield {"__interrupt__": [Interrupt()]}
 
     class MemoryManager:
         def __init__(self, *_args, **_kwargs):
@@ -1590,24 +1587,29 @@ def test_v4_waiting_resume_preserves_state_only_for_review_input_failure(
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", path)
     monkeypatch.setattr(main, "_create_v4_graph", lambda: FakeGraph())
     monkeypatch.setattr(main, "XHSMemoryManager", MemoryManager)
-    monkeypatch.setattr(
-        main,
-        "collect_interrupt_response",
-        lambda _payload: (_ for _ in ()).throw(
-            ValueError("review input failed")
+    cases = (
+        (["--thread-id", missing_reference_run.thread_id], missing_reference_run.thread_id),
+        (
+            [
+                "--resume",
+                invalid_reference_run.thread_id,
+                "--review-reference",
+                str(invalid_reference),
+            ],
+            invalid_reference_run.thread_id,
         ),
     )
-    monkeypatch.setattr("sys.argv", ["main.py", "--thread-id", run.thread_id])
+    for argv, thread_id in cases:
+        monkeypatch.setattr("sys.argv", ["main.py", *argv])
+        with pytest.raises(SystemExit) as exc_info:
+            main.main()
 
-    with pytest.raises(SystemExit) as exc_info:
-        main.main()
-
-    assert exc_info.value.code == 1
-    check = RunRegistry(path)
-    waiting = check.get_by_thread_id(run.thread_id)
-    assert waiting.execution_state == "WAITING_HUMAN"
-    assert waiting.error_summary == "ValueError: review input failed"
-    check.close()
+        assert exc_info.value.code == 1
+        check = RunRegistry(path)
+        waiting = check.get_by_thread_id(thread_id)
+        assert waiting.execution_state == "WAITING_HUMAN"
+        assert "reference" in waiting.error_summary.lower()
+        check.close()
 
 
 def test_review_interrupt_remains_awaiting_review_when_input_stops(monkeypatch, tmp_path):
