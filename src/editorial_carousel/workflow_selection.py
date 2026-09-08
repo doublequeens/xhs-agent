@@ -55,8 +55,15 @@ def select_workflow_context(
     existing = registry.get_by_thread_id(thread_id)
     if existing is None:
         return WorkflowContext(
-            workflow_version=requested_version or "llm_scene_v3",
+            workflow_version=requested_version or "llm_scene_v4",
             run_mode=run_mode or "production",
+        )
+
+    if existing.workflow_version != "llm_scene_v4":
+        raise RunRegistryError(
+            "old checkpoint workflow_version="
+            f"{existing.workflow_version!r} is unsupported; remove the old checkpoint "
+            "and create a new llm_scene_v4 run"
         )
 
     if requested_version is not None and requested_version != existing.workflow_version:
@@ -75,24 +82,31 @@ def select_workflow_context(
 def build_graph_for_context(
     context: WorkflowContext,
     *,
-    v3_factory: GraphFactory,
+    v3_factory: GraphFactory | None = None,
     v4_factory: GraphFactory,
 ) -> object:
     """Build exactly one graph for a previously selected context."""
 
-    if context.workflow_version == "llm_scene_v3":
-        return v3_factory()
     if context.workflow_version == "llm_scene_v4":
         return v4_factory()
-    raise RunRegistryError(f"unsupported workflow version: {context.workflow_version!r}")
+    raise RunRegistryError(
+        "old checkpoint workflow_version="
+        f"{context.workflow_version!r} is unsupported; remove the old checkpoint "
+        "and create a new llm_scene_v4 run"
+    )
 
 
 def build_graph_for_run(run: AgentRun, factories: GraphFactories) -> object:
     """Build the graph selected by one immutable registry row."""
 
+    if run.workflow_version != "llm_scene_v4":
+        raise RunRegistryError(
+            "old checkpoint workflow_version="
+            f"{run.workflow_version!r} is unsupported; remove the old checkpoint "
+            "and create a new llm_scene_v4 run"
+        )
     context = WorkflowContext(run.workflow_version, run.run_mode)
     return build_graph_for_context(
         context,
-        v3_factory=factories["llm_scene_v3"],
         v4_factory=factories["llm_scene_v4"],
     )

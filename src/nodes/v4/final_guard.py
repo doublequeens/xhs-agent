@@ -17,6 +17,8 @@ from typing import Any
 from src.nodes.v4.human_review import _coerce_inputs, _coerce_workspace
 from src.review.v4_decisions import (
     HumanReviewDecisionError,
+    revalidate_human_review_decision,
+    revalidate_human_review_reference,
     verify_human_review_decision,
 )
 from src.review.v4_workspace import ReviewWorkspaceInputsV4, ReviewWorkspaceV4
@@ -42,12 +44,6 @@ class V4FinalGuardResult:
     inputs: ReviewWorkspaceInputsV4
 
 
-def _exact(value: Any, model: type, label: str):
-    if type(value) is not model:
-        raise V4FinalGuardError(f"v4 Final Guard requires an exact {label}")
-    return value
-
-
 def verify_v4_final_policy(state: Mapping[str, Any]) -> V4FinalGuardResult:
     """Recompute the full reviewed terminal state before any publication."""
 
@@ -55,16 +51,21 @@ def verify_v4_final_policy(state: Mapping[str, Any]) -> V4FinalGuardResult:
         raise V4FinalGuardError("v4 Final Guard requires a state mapping")
     inputs = _coerce_inputs(state)
     workspace = _coerce_workspace(state, inputs)
-    decision = _exact(
-        state.get("human_review_decision_v4"),
-        HumanReviewDecisionV4,
-        "terminal HumanReviewDecisionV4",
-    )
-    reference = _exact(
-        state.get("human_review_decision_reference_v4"),
-        HumanReviewDecisionReferenceV4,
-        "terminal HumanReviewDecisionReferenceV4",
-    )
+    try:
+        # The production checkpoint serializer may rehydrate tuple-valued
+        # nested fields (notably asset_decisions) as lists.  Rebuild both
+        # exact review models through the shared canonical JSON boundary
+        # before the append-only verifier and attestation consume them.
+        decision = revalidate_human_review_decision(
+            state.get("human_review_decision_v4")
+        )
+        reference = revalidate_human_review_reference(
+            state.get("human_review_decision_reference_v4")
+        )
+    except HumanReviewDecisionError as error:
+        raise V4FinalGuardError(
+            "v4 Final Guard requires canonical terminal review models"
+        ) from error
     current_package = state.get("publish_package")
     try:
         # The strongest public seam: reopens the append-only record, the

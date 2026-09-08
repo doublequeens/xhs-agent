@@ -18,14 +18,14 @@
 
 ## Current architecture
 
-生产图由 `src/graph.py` 构建，采用 `llm_scene_v3` 动态视觉生产路径。内容主链从 domain routing、选题、写作经过 R1/R2、标题、hashtag 到 assembler；assembler 之后进入动态视觉链：`content_atomizer → visual_director → asset_resolver → page_designer → design_plan_qa → generic_scene_renderer → render_qa → visual_critic → human_review → final_policy_guard → content_writer`。修订回路：`design_plan_qa`/`render_qa` 失败回 `design_reviser`；`visual_critic` 失败且修订轮 < 2 回 `design_reviser`，第 2 轮仍失败带 `visual_needs_attention` 进 Human Review；`design_reviser` 在 family/页序重排时经 `visual_route_override` 回 `visual_director`，否则回 `design_plan_qa`。`design_plan_qa` 和 `render_qa` 各有连续失败中断（`MAX_QA_FAILURES`/`MAX_RENDER_QA_FAILURES`，当前为 6 次，抛 `VisualProductionInterrupted`）。运行时只有这一条现代生产路径；`src/editorial_carousel/legacy.py` 是旧 v1/v2 checkpoint 到 v3 合同的唯一兼容迁移边界（丢弃旧视觉状态、标记 `llm_scene_v3`、在 assembler 后重新进入）。
+生产图由 `src/graph_v4.py` 构建，采用 `llm_scene_v4` 动态视觉生产路径。内容主链从 domain routing、选题、写作经过 R1/R2、标题、hashtag 到 assembler；assembler 之后进入 v4 链：`content_atomizer → content_lock_builder → semantic_modeling → visual_authoring → asset_resolver → composition_planning → layout_compiler → design_plan_qa → generic_scene_renderer → render_qa → visual_critic → review_workspace_builder → human_review → final_policy_guard → content_writer`。Human Review 通过本地 graph-free review CLI 完成，所有新 production run 的 registry 身份在 checkpoint 之前固定为 v4。修订回路由 typed revision state machine 驱动，Q0–Q3 硬门失败不得强制放行；Q4 失败可在预算内回到对应 producing node，耗尽后带 `visual_needs_attention` 进入人工审核。旧 checkpoint 不属于当前恢复面，物理删除 v3 代码是单独的后续退休计划。
 
 视觉阶段的关键约束：一套 carousel 只用一个 `template_family`（六个 family 是参考视觉 DNA，不是固定页面模板）；页数 5–18 由 Visual Director 根据文案决定；图片内可见文字只能来自 `ContentAtomSet`，视觉阶段不得增删改写；图片不得自动加入 AI 标识、示意图标签或免责声明；AI 来源仅写入内部 manifest。Human Review 统一在所有硬 QA 之后进行一次；Final Guard 在其后执行，硬 QA 永远不允许强制放行，审美覆盖可由人工显式记录。
 
 ## Non-negotiable contracts
 
-- 保持 v3 合同的 producer/consumer 和哈希绑定：`ContentAtomSet`（atomizer → director/designer/QA/publish）、`VisualDirectionPlan`（director → asset/page-designer/QA/render）、`AssetManifest`/`AssetResolutionResult`（resolver → designer/QA/render/publish）、`CarouselDesignPlan`（designer → QA/compiler/render/publish）、`DesignPlanQAResult`（design_plan_qa → render/publish）、`RenderManifest`（renderer → render_qa/critic/publish）、`RenderQAResult`（render_qa → critic/publish）、`VisualCritique`（critic → human_review/publish）、`ContentLock`（assembler → human_review/final_guard/publish；不再含 storyboards，绑定 `content_atom_set_sha256`）、`PublishAttestation`（publish：`workflow_version=llm_scene_v3`，哈希 10 个合同 + 每个 PNG）。
-- 不恢复已删除的旧视觉 node/合同/renderer（`visual_strategy_planner`、`storyboard_generator`、`carousel_qa`、`editorial_carousel_renderer`、`VisualPlan`、`CarouselPayload`、`ResolvedVariant`、`modern_v2`、`recommended_frame_count`、固定六模板 HTML/CSS）；不让业务节点绕过 `legacy.py` 直接处理旧状态。旧名称只允许出现在历史 spec、checkpoint 迁移说明和断言其不存在的测试中。
+- 保持 v4 合同的 producer/consumer 和哈希绑定：`ContentAtomSetV4`、`ContentLock`、`SemanticContentModelV4`、`CarouselNarrativeV4`、`PageBriefSetV4`、`VisualDirectionPlanV4`、`AssetManifest`/`AssetResolutionResult`、`CarouselDesignPlanV4`、`DesignPlanQAResultV4`、`RenderManifestV4`、`RenderQAResultV4`、`CarouselAestheticEvaluationV4`、`ReviewWorkspaceReferenceV4`、`HumanReviewDecisionV4`/`HumanReviewDecisionReferenceV4`、`FinalPolicyAttestationV4` 和 `PublishAttestationV4`。每个消费边界重算 canonical hash 与文件字节绑定；publish attestation 固定 `workflow_version=llm_scene_v4` 并绑定十个合同及每个 PNG/contact-sheet 字节哈希。
+- 不恢复已删除的旧视觉 node/合同/renderer（`visual_strategy_planner`、`storyboard_generator`、`carousel_qa`、`editorial_carousel_renderer`、`VisualPlan`、`CarouselPayload`、`ResolvedVariant`、`modern_v2`、`recommended_frame_count`、固定六模板 HTML/CSS）；不让业务节点绕过 v4 合同边界处理旧状态。旧名称只允许出现在历史 spec、checkpoint 迁移说明和断言其不存在的测试中。v3 物理代码退休不与本次 cutover 混做。
 - 不绕过 Design Plan QA、Render QA、Visual Critic、Human Review 或 Final Guard；硬 QA 失败必须走修订回路或中断，永远不允许强制放行。人工可见文字编辑必须清除全部 8 个视觉合同与 atoms，回 R2/assembler/content_atomizer 重新进入。
 - 不修改 ContentLock 已锁定的事实、标题、步骤或可见文字来实现“视觉救援”；视觉阶段只能换行、分组、强调和按语义边界拆分分页。
 - 外部素材必须通过 provider、许可、containment、no-follow、事务绑定和字节哈希检查后才能进入已批准 manifest；AI provenance 仅写入内部数据，绝不进入页面可见文字或 PNG。
@@ -47,7 +47,7 @@ git diff --check
 
 ## State, assets, and outputs
 
-- 不删除或重建 `checkpoints.sqlite`、`data/agent_runs.sqlite`、`data/xhs_memory.db`、`data/chroma` 来解决普通故障；中断任务用 `main.py --runs` 和 `--resume` 恢复。
+- 不删除或重建当前 v4 的 `checkpoints.sqlite`、`data/agent_runs.sqlite`、`data/xhs_memory.db`、`data/chroma` 来解决普通故障；中断任务用 `main.py --runs` 和 `--resume` 恢复。旧 v1/v2/v3 checkpoint 不受支持，用户可在确认不再需要后自行删除，代码不得迁移或重建它们。
 - `outputs/publish/` 是验证后的本地发布包。不要手工覆盖 canonical JSON、ContentLock、manifest 或已生成图片，也不要把运行产物提交到 Git。
 - `~/.xhs-agent/` 下的浏览器 profile、下载、诊断和日志属于本机状态，不提交。
 - 外部素材事务失败时保留主异常、recovery journal 和清理证据；不得用清理异常掩盖原始失败。

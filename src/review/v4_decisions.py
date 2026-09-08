@@ -3,9 +3,9 @@
 The review page's ``decision.json`` is mutable intake.  This module is the
 only boundary that can turn that intent into a terminal decision record.  It
 revalidates the externally-authorized workspace, recomputes the deterministic
-Q0-Q3 source seam, derives rendered asset bytes and all hashes, then appends a
-single no-replace decision record beside (never inside) the immutable review
-workspace.
+Q0-Q3 source seam, derives rendered asset bytes and all hashes, seals the
+validated intent beside the revision, then appends a single no-replace
+decision record beside (never inside) the immutable review workspace.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ from src.review.v4_workspace import (
     _rendered_assets,
     validate_review_workspace_inputs,
     verify_review_workspace,
+    write_review_intent,
 )
 from src.visual_design.v4.revisions import route_revision
 from src.visual_runtime.artifact_identity import (
@@ -56,6 +57,7 @@ from src.visual_runtime.artifact_identity import (
     _lease_context,
     _open_absolute_directory,
     read_verified_artifact_snapshot,
+    read_verified_artifact_snapshot_at,
     revalidate_artifact_paths,
     resolve_artifact_paths,
     ArtifactIdentity,
@@ -85,6 +87,7 @@ HumanReviewRouteV4 = Literal[
 ]
 
 _DECISION_RECORD = "human-review-decision.json"
+_SEALED_INTENT_RECORD = "human-review-intent.json"
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 _VISIBLE_COPY_FIELDS = frozenset(
     {
@@ -166,6 +169,10 @@ def _canonical_decision_bytes(decision: HumanReviewDecisionV4) -> bytes:
     return canonical_json_v4(decision.model_dump(mode="json")).encode("utf-8")
 
 
+def _canonical_intent_bytes(intent: HumanReviewIntentV4) -> bytes:
+    return canonical_json_v4(intent.model_dump(mode="json")).encode("utf-8")
+
+
 def _identity(value: object, name: str) -> str:
     if type(value) is not str or not value or not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9_.:-]*", value
@@ -199,6 +206,60 @@ def _intent(value: HumanReviewIntentV4 | Mapping[str, Any]) -> HumanReviewIntent
         return HumanReviewIntentV4.model_validate(dict(value))
     except Exception as error:
         raise HumanReviewDecisionError("human review intent is malformed or forged") from error
+
+
+def _revalidate_review_model(value: Any, model: type, label: str) -> Any:
+    """Rebuild a review model through canonical JSON after checkpoint hops.
+
+    LangGraph's msgpack serializer can preserve a Pydantic model class while
+    rehydrating tuple fields (notably ``asset_decisions``) as lists.  Exact
+    class checks therefore do not establish the model's strict nested shape.
+    Canonical JSON revalidation restores the declared tuple/frozen structure
+    and reruns every hash/integrity validator without accepting a plain cast.
+    """
+
+    if isinstance(value, model):
+        try:
+            payload = value.model_dump(mode="json")
+        except Exception as error:
+            raise HumanReviewDecisionError(f"{label} cannot be serialized canonically") from error
+    elif isinstance(value, Mapping):
+        payload = dict(value)
+    else:
+        raise HumanReviewDecisionError(f"{label} is not an exact review model")
+    try:
+        restored = model.model_validate_json(
+            canonical_json_v4(payload).encode("utf-8")
+        )
+    except Exception as error:
+        raise HumanReviewDecisionError(f"{label} failed canonical revalidation") from error
+    if type(restored) is not model:
+        raise HumanReviewDecisionError(f"{label} is not an exact review model")
+    return restored
+
+
+def revalidate_human_review_decision(
+    value: Any,
+) -> HumanReviewDecisionV4:
+    """Canonicalize a checkpoint-carried decision before any strict boundary."""
+
+    return _revalidate_review_model(
+        value,
+        HumanReviewDecisionV4,
+        "human review decision",
+    )
+
+
+def revalidate_human_review_reference(
+    value: Any,
+) -> HumanReviewDecisionReferenceV4:
+    """Canonicalize a checkpoint-carried decision reference before use."""
+
+    return _revalidate_review_model(
+        value,
+        HumanReviewDecisionReferenceV4,
+        "human review decision reference",
+    )
 
 
 def _history(value: object) -> tuple[RevisionEventV4, ...]:
@@ -489,6 +550,105 @@ def _decision_from_intent(
     return decision, edited_package, visible_result_hash
 
 
+def _seal_review_intent(paths: ArtifactPaths, intent: HumanReviewIntentV4) -> None:
+    """Publish one canonical intent sidecar without replacing prior bytes.
+
+    The mutable ``review/decision.json`` file remains a UI intake surface, but
+    it is not a terminal trust root.  The sidecar lives directly under the
+    revision root so it is outside the mutable workspace tree and is published
+    with the same descriptor-relative, no-follow guarantees as the decision
+    record.  A retry may observe an identical sidecar (for example after a
+    crash between this write and the decision append); any different bytes are
+    rejected before mutable intake or terminal state can change.
+    """
+
+    raw = _canonical_intent_bytes(intent)
+    try:
+        checked_paths = revalidate_artifact_paths(paths)
+        with _lease_context(
+            _open_absolute_directory(checked_paths.revision_root, create=False)
+        ) as lease:
+            lease.assert_intact()
+            try:
+                _atomic_write_at(
+                    lease.fd,
+                    (_SEALED_INTENT_RECORD,),
+                    raw,
+                    replace_existing=False,
+                )
+            except ArtifactBindingError:
+                # A prior submitter may have won the no-replace race. Reopen
+                # below and accept it only when its bytes are exact. If the
+                # write failed for another reason and no sidecar exists, the
+                # read fails closed and no terminal record can be appended.
+                pass
+            else:
+                lease.assert_intact()
+                return
+            try:
+                existing = read_verified_artifact_snapshot_at(
+                    lease.fd,
+                    (_SEALED_INTENT_RECORD,),
+                    None,
+                )
+            except ArtifactBindingError as error:
+                raise HumanReviewDecisionError(
+                    "sealed human review intent could not be read safely"
+                ) from error
+            lease.assert_intact()
+            if existing.raw != raw:
+                raise HumanReviewDecisionError(
+                    "sealed human review intent differs from the submission"
+                )
+    except HumanReviewDecisionError:
+        raise
+    except (ArtifactBindingError, ArtifactIdentityError, OSError, ValueError) as error:
+        raise HumanReviewDecisionError(
+            "validated review intent could not be sealed before terminal append"
+        ) from error
+
+
+def _read_sealed_review_intent(workspace: ReviewWorkspaceV4) -> HumanReviewIntentV4:
+    """Read and canonically revalidate the immutable terminal-intent sidecar."""
+
+    try:
+        if type(workspace) is not ReviewWorkspaceV4:
+            raise HumanReviewDecisionError(
+                "sealed human review intent requires an exact workspace"
+            )
+        verify_review_workspace(workspace)
+        paths = revalidate_artifact_paths(workspace.artifact_paths)
+        snapshot = read_verified_artifact_snapshot(
+            paths.revision_root / _SEALED_INTENT_RECORD,
+            None,
+            containment_root=paths.revision_root,
+        )
+        try:
+            intent = HumanReviewIntentV4.model_validate_json(snapshot.raw)
+        except Exception as error:
+            raise HumanReviewDecisionError(
+                "sealed human review intent is malformed or forged"
+            ) from error
+        canonical = _canonical_intent_bytes(intent)
+        if snapshot.raw != canonical:
+            raise HumanReviewDecisionError(
+                "sealed human review intent is not canonical"
+            )
+        return intent
+    except HumanReviewDecisionError:
+        raise
+    except (
+        ReviewBindingError,
+        ArtifactBindingError,
+        ArtifactIdentityError,
+        OSError,
+        ValueError,
+    ) as error:
+        raise HumanReviewDecisionError(
+            "sealed human review intent is missing or unsafe"
+        ) from error
+
+
 def _append_decision_record(paths: Any, raw: bytes) -> None:
     try:
         with _lease_context(_open_absolute_directory(paths.revision_root, create=False)) as lease:
@@ -505,10 +665,10 @@ def _read_decision_record(workspace: ReviewWorkspaceV4, reference: HumanReviewDe
             raise HumanReviewDecisionError(
                 "terminal decision record requires an externally-authorized workspace"
             )
-        if type(reference) is not HumanReviewDecisionReferenceV4:
-            raise HumanReviewDecisionError("terminal decision reference is not exact")
-        HumanReviewDecisionReferenceV4.model_validate(
-            reference.model_dump(mode="python")
+        reference = _revalidate_review_model(
+            reference,
+            HumanReviewDecisionReferenceV4,
+            "terminal decision reference",
         )
         try:
             verify_review_workspace(workspace)
@@ -528,7 +688,11 @@ def _read_decision_record(workspace: ReviewWorkspaceV4, reference: HumanReviewDe
             reference.decision_raw_sha256,
             containment_root=paths.revision_root,
         )
-        decision = HumanReviewDecisionV4.model_validate_json(snapshot.raw)
+        decision = _revalidate_review_model(
+            json.loads(snapshot.raw),
+            HumanReviewDecisionV4,
+            "terminal decision record",
+        )
         canonical = _canonical_decision_bytes(decision)
         if (
             snapshot.raw != canonical
@@ -655,12 +819,8 @@ def verify_human_review_decision(
 ) -> HumanReviewDecisionV4:
     """Reopen and verify every source/decision byte before routing."""
 
-    if type(decision) is not HumanReviewDecisionV4:
-        raise HumanReviewDecisionError("decision must be exact HumanReviewDecisionV4")
-    try:
-        HumanReviewDecisionV4.model_validate(decision.model_dump(mode="python"))
-    except Exception as error:
-        raise HumanReviewDecisionError("decision integrity is invalid") from error
+    decision = revalidate_human_review_decision(decision)
+    reference = revalidate_human_review_reference(reference)
     stored, raw = _read_decision_record(workspace, reference)
     if stored != decision or raw != _canonical_decision_bytes(decision):
         raise HumanReviewDecisionError("caller decision differs from append-only decision record")
@@ -1066,6 +1226,60 @@ def _state_patch(
     return patch
 
 
+def _validate_resume_intent(
+    intent: HumanReviewIntentV4 | Mapping[str, Any],
+    decision: HumanReviewDecisionV4,
+    *,
+    current_package: Mapping[str, Any] | None,
+) -> tuple[HumanReviewIntentV4, Mapping[str, Any] | None]:
+    """Bind the sealed review intent to the persisted terminal decision."""
+
+    parsed = _intent(intent)
+    if parsed.action != decision.action:
+        raise HumanReviewDecisionError(
+            "sealed review intent action differs from the persisted decision"
+        )
+    expected_rationale = (
+        parsed.feedback if parsed.action == "REQUEST_REVISION" else parsed.rationale
+    )
+    if decision.rationale != expected_rationale:
+        raise HumanReviewDecisionError(
+            "sealed review intent rationale differs from the persisted decision"
+        )
+
+    edited_package: Mapping[str, Any] | None = None
+    if parsed.action == "REJECT_OR_REPLACE_ASSET":
+        rejected = {
+            item.asset_id
+            for item in decision.asset_decisions
+            if item.decision == "rejected"
+        }
+        if rejected != set(parsed.asset_ids):
+            raise HumanReviewDecisionError(
+                "sealed asset intent differs from the persisted decision"
+            )
+        for item in decision.asset_decisions:
+            expected = "rejected" if item.asset_id in rejected else "approved"
+            expected_rationale = parsed.rationale if expected == "rejected" else None
+            if item.decision != expected or item.rationale != expected_rationale:
+                raise HumanReviewDecisionError(
+                    "sealed asset intent differs from the persisted decision"
+                )
+    elif parsed.action == "VISIBLE_COPY_EDIT":
+        edited_package, payload_sha, result_sha = _visible_copy_edit(
+            parsed,
+            current_package,
+        )
+        if (
+            decision.visible_copy_payload_sha256 != payload_sha
+            or decision.visible_copy_result_sha256 != result_sha
+        ):
+            raise HumanReviewDecisionError(
+                "sealed visible-copy intent differs from the persisted decision"
+            )
+    return parsed, edited_package
+
+
 def submit_human_review_intent(
     workspace: ReviewWorkspaceV4,
     inputs: ReviewWorkspaceInputsV4,
@@ -1100,6 +1314,20 @@ def submit_human_review_intent(
         decision_id_factory=decision_id_factory,
         current_package=current_package,
     )
+    # Seal the exact validated intent before touching mutable UI intake or
+    # attempting the no-replace terminal append.  A divergent retry therefore
+    # fails closed without overwriting the original submission's intake.
+    _seal_review_intent(inputs.artifact_paths, parsed_intent)
+    try:
+        persisted_intent = write_review_intent(workspace, parsed_intent)
+    except ReviewBindingError as error:
+        raise HumanReviewDecisionError(
+            "validated review intent could not be persisted before terminal append"
+        ) from error
+    if persisted_intent != parsed_intent:
+        raise HumanReviewDecisionError(
+            "persisted review intent differs from the validated submission"
+        )
     failures = _normalized_failures(parsed_intent, inputs, assets)
     request = _revision_request(failures, inputs, history)
     raw = _canonical_decision_bytes(decision)
@@ -1154,6 +1382,82 @@ def submit_human_review_intent(
         revision_request=request,
         normalized_failures=failures,
         edited_publish_package=None if edited_package is None else MappingProxyType(dict(edited_package)),
+    )
+
+
+def resume_human_review_decision(
+    workspace: ReviewWorkspaceV4,
+    inputs: ReviewWorkspaceInputsV4,
+    reference: HumanReviewDecisionReferenceV4 | Mapping[str, Any],
+    *,
+    revision_history: tuple[RevisionEventV4, ...] = (),
+    current_package: Mapping[str, Any] | None = None,
+) -> HumanReviewActionResultV4:
+    """Resume from one externally referenced, already appended decision.
+
+    This path deliberately does not append a second terminal record.  It
+    reopens the immutable record, binds the sealed intent to it for every
+    action, then builds the same verified route/state patch as the in-process
+    submission path.
+    """
+
+    reference = _revalidate_review_model(
+        reference,
+        HumanReviewDecisionReferenceV4,
+        "resume decision reference",
+    )
+    decision = read_human_review_decision(workspace, reference)
+    intent, edited_package = _validate_resume_intent(
+        _read_sealed_review_intent(workspace),
+        decision,
+        current_package=current_package,
+    )
+    verification_package = (
+        edited_package if edited_package is not None else current_package
+    )
+    checked = verify_human_review_decision(
+        decision,
+        reference,
+        workspace,
+        inputs,
+        current_package=verification_package,
+    )
+    _, assets = _workspace_source(workspace, inputs)
+    failures = _normalized_failures(intent, inputs, assets)
+    request = _revision_request(failures, inputs, revision_history)
+    route = _action_route(checked.action)
+    route_context = _build_route_context(
+        checked,
+        reference,
+        workspace,
+        inputs,
+        route=route,
+        edited_package=edited_package,
+    )
+    route_evidence = _route_context_evidence(route_context)
+    patch = _state_patch(
+        checked,
+        reference,
+        workspace,
+        route=route,
+        request=request,
+        failures=failures,
+        edited_package=edited_package,
+        route_context=route_context,
+        route_evidence=route_evidence,
+    )
+    return HumanReviewActionResultV4(
+        decision=checked,
+        reference=reference,
+        route=route,
+        route_context=route_context,
+        route_evidence=route_evidence,
+        state_patch=MappingProxyType(patch),
+        revision_request=request,
+        normalized_failures=failures,
+        edited_publish_package=(
+            None if edited_package is None else MappingProxyType(dict(edited_package))
+        ),
     )
 
 
@@ -1263,6 +1567,9 @@ __all__ = [
     "approve_workspace",
     "clear_human_review_route_context_v4",
     "read_human_review_decision",
+    "revalidate_human_review_decision",
+    "revalidate_human_review_reference",
+    "resume_human_review_decision",
     "route_after_human_review_v4",
     "submit_human_review_intent",
     "verify_human_review_decision",

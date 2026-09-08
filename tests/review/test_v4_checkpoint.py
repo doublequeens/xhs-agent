@@ -25,9 +25,12 @@ from src.schemas.v4.review import (
     ReviewWorkspaceReferenceV4,
 )
 from src.review.v4_workspace import build_review_workspace, load_review_workspace
+from src.review.v4_decisions import verify_human_review_decision
+from src.nodes.v4.final_guard import verify_v4_final_policy
 
 from tests.review.test_v4_workspace import _inputs
 from tests.test_main import _load_main
+from tests.v4_review_state import reviewed_state
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +113,43 @@ def _waiting_registry(tmp_path: Path, thread_id: str) -> RunRegistry:
         execution_state="WAITING_HUMAN",
     )
     return registry
+
+
+def test_sqlite_checkpoint_round_trip_revalidates_review_decision(tmp_path):
+    """The production SQLite serializer may degrade tuple fields to lists."""
+
+    state, inputs, workspace, result = reviewed_state(tmp_path)
+    checkpoint_path = tmp_path / "decision-round-trip.sqlite"
+    thread_id = inputs.artifact_paths.identity.run_id
+    _write_checkpoint(
+        checkpoint_path,
+        thread_id,
+        dict(state),
+    )
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from src.checkpoint_serde import checkpoint_serializer
+
+    connection = sqlite3.connect(checkpoint_path, check_same_thread=False)
+    try:
+        saver = SqliteSaver(connection, serde=checkpoint_serializer())
+        restored = saver.get_tuple(
+            {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        )
+        assert restored is not None
+        channels = restored.checkpoint["channel_values"]
+        checked = verify_human_review_decision(
+            channels["human_review_decision_v4"],
+            channels["human_review_decision_reference_v4"],
+            workspace,
+            inputs,
+        )
+        final_guard = verify_v4_final_policy(channels)
+    finally:
+        connection.close()
+
+    assert checked == result.decision
+    assert final_guard.decision == result.decision
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +244,7 @@ def test_main_entry_review_show_uses_real_loader_without_injection(
 
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", tmp_path / "runs.sqlite")
     monkeypatch.setattr(main, "DEFAULT_CHECKPOINT_PATH", cp)
-    monkeypatch.setattr(main, "create_graph", _forbidden)
+    monkeypatch.setattr(main, "_create_v4_graph", _forbidden)
     monkeypatch.setattr(main, "XHSMemoryManager", _forbidden)
     monkeypatch.setattr(sys, "argv", ["main.py", "--review-show", thread_id])
 
@@ -386,7 +426,7 @@ def test_default_loader_closes_connections_and_never_writes(tmp_path, monkeypatc
             checkpoint_path=cp,
         )
     # A v3 registry row must be rejected before any checkpoint connection opens.
-    registry.create_run("v3-thread")
+    registry.create_run("v3-thread", workflow_version="llm_scene_v3")
     with pytest.raises(main.RunRegistryError, match="llm_scene_v4"):
         main.run_v4_review_cli(
             main.parse_cli_args(["--review-show", "v3-thread"]),

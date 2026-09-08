@@ -223,6 +223,34 @@ def _passthrough(_state, **_kwargs):
     return {}
 
 
+class _InertStructuredVisualModel:
+    def generate_json(self, *args, **kwargs):  # pragma: no cover - never called
+        raise AssertionError(
+            "human-review state-channel fakes must not invoke the visual model"
+        )
+
+
+class _InertImageGenerationProvider:
+    def generate(self, *args, **kwargs):  # pragma: no cover - never called
+        raise AssertionError(
+            "human-review state-channel fakes must not invoke image generation"
+        )
+
+
+def _install_offline_visual_factories(monkeypatch) -> None:
+    """Keep graph wrappers offline even when their node fakes ignore providers."""
+
+    monkeypatch.setattr(graph_module, "_VISUAL_MODEL", _InertStructuredVisualModel())
+    monkeypatch.setattr(
+        "src.visual_ai.get_structured_visual_model",
+        lambda: _InertStructuredVisualModel(),
+    )
+    monkeypatch.setattr(
+        "src.visual_ai.get_image_generation_provider",
+        lambda: _InertImageGenerationProvider(),
+    )
+
+
 def _install_noop_chain(monkeypatch) -> None:
     """Replace every node except human_review / final_policy_guard with a
     passthrough, so the seeded state flows through the real conditional edges
@@ -258,6 +286,7 @@ def _install_noop_chain(monkeypatch) -> None:
     )
     for node_name in pre_visual:
         monkeypatch.setattr(graph_module.nodes, node_name, _passthrough)
+    _install_offline_visual_factories(monkeypatch)
 
     # decision_engine must route into the visual chain.
     def decision_route(_state):

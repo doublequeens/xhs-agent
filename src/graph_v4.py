@@ -39,11 +39,11 @@ from src.schemas.v4.agent_state import AgentStateV4
 from src.schemas.v4.revision import VisualExecutionInterrupted
 from src.visual_runtime.checkpointing import DEFAULT_CHECKPOINT_PATH, _create_checkpointer
 
-import src.nodes as nodes
 from src.nodes.v4 import assets as v4assets
 from src.nodes.v4 import authoring as v4authoring
 from src.nodes.v4 import composition as v4composition
 from src.nodes.v4 import content as v4content
+from src.nodes.v4 import content_writer as v4content_writer
 from src.nodes.v4 import critic as v4critic
 from src.nodes.v4 import design_qa as v4design_qa
 from src.nodes.v4 import final_guard as v4final_guard
@@ -264,9 +264,11 @@ def create_graph_v4(
     builder.add_node(
         "revision", _gateway_node(v4revision.revision_node, gateway=gateway)
     )
-    # Terminal writers: production reuses the v3 memory writer; shadow writes
-    # an isolated evaluation bundle and never reaches content_writer.
-    builder.add_node("content_writer", nodes.content_writer_node)
+    # Terminal writers: production persists through the v4 memory adapter;
+    # shadow writes an isolated evaluation bundle and never reaches it.
+    # Resolve the module attribute at graph-build time so callers can inject a
+    # bounded writer in tests without changing production routing.
+    builder.add_node("content_writer", v4content_writer.content_writer_v4_node)
     if shadow_root is None:
         builder.add_node("shadow_artifact_writer", v4shadow_writer.shadow_writer_node)
     else:

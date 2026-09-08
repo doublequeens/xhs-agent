@@ -1828,9 +1828,65 @@ def read_review_intent(workspace: ReviewWorkspaceV4) -> HumanReviewIntentV4:
         raise ReviewBindingError("review decision intake is malformed or unsafe") from error
 
 
+def write_review_intent(
+    workspace: ReviewWorkspaceV4,
+    intent: HumanReviewIntentV4 | Mapping[str, Any],
+) -> HumanReviewIntentV4:
+    """Atomically persist one exact mutable intent in the uncommitted intake.
+
+    ``decision.json`` is deliberately excluded from the immutable workspace
+    manifest, but it still lives below the anchored review directory.  This
+    seam validates the intent first, pins that directory with a no-follow
+    lease, replaces only the bounded intake file atomically, and reopens the
+    exact bytes before returning.  Callers can therefore place this write
+    before appending an immutable terminal decision.
+    """
+
+    if type(workspace) is not ReviewWorkspaceV4:
+        raise ReviewBindingError("review decision intake requires an exact workspace")
+    try:
+        parsed = (
+            intent
+            if type(intent) is HumanReviewIntentV4
+            else HumanReviewIntentV4.model_validate(dict(intent))
+            if isinstance(intent, Mapping)
+            else None
+        )
+        if type(parsed) is not HumanReviewIntentV4:
+            raise ReviewBindingError("review decision intake is malformed")
+        raw = canonical_json_v4(parsed.model_dump(mode="json")).encode("utf-8")
+        verify_review_workspace(workspace)
+        paths = revalidate_artifact_paths(workspace.artifact_paths)
+        with _lease_context(_open_absolute_directory(paths.review_root, create=False)) as lease:
+            lease.assert_intact()
+            _atomic_write_at(
+                lease.fd,
+                ("decision.json",),
+                raw,
+                replace_existing=True,
+            )
+            lease.assert_intact()
+        persisted = read_review_intent(workspace)
+        if persisted != parsed:
+            raise ReviewBindingError("review decision intake changed during persistence")
+        return persisted
+    except ReviewBindingError:
+        raise
+    except (
+        ArtifactIdentityError,
+        ArtifactBindingError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ) as error:
+        raise ReviewBindingError("review decision intake could not be persisted safely") from error
+
+
 __all__ = [
     "ReviewBindingError", "ReviewCleanupOutcomeV4", "ReviewWorkspaceInputsV4",
     "ReviewWorkspaceV4", "RenderedAssetEvidenceV4", "build_review_workspace",
     "load_review_workspace", "read_rendered_asset_evidence",
-    "read_review_intent", "validate_review_workspace_inputs", "verify_review_workspace",
+    "read_review_intent", "write_review_intent", "validate_review_workspace_inputs",
+    "verify_review_workspace",
 ]

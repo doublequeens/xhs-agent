@@ -11,8 +11,12 @@ tests exercise routing and boundary semantics rather than providers.
 
 from __future__ import annotations
 
+import copyreg
+import io
+import pickle
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from langgraph.checkpoint.memory import InMemorySaver
@@ -31,6 +35,48 @@ from src.nodes.v4 import render as v4render
 
 class HarnessStopped(Exception):
     """Raised by stubs to halt the graph at a controlled point."""
+
+
+def _restore_mapping_proxy(value):
+    return MappingProxyType(value)
+
+
+def _reduce_mapping_proxy(value):
+    return _restore_mapping_proxy, (dict(value),)
+
+
+class _ObjectCheckpointSerializer:
+    """Preserve exact reviewed fixture objects across the synthetic hop.
+
+    The production checkpoint serializer intentionally rehydrates contracts
+    through canonical JSON at review boundaries.  This helper only supports
+    the approved-terminal injection seam, where the fixture is already the
+    verified Human Review output and the test must keep tuple-valued decision
+    fields exact while executing the real downstream graph nodes.
+    """
+
+    def dumps_typed(self, value):
+        buffer = io.BytesIO()
+        pickler = pickle.Pickler(buffer)
+        pickler.dispatch_table = {
+            **copyreg.dispatch_table,
+            MappingProxyType: _reduce_mapping_proxy,
+        }
+        pickler.dump(value)
+        return "pickle", buffer.getvalue()
+
+    def loads_typed(self, value):
+        return pickle.loads(value[1])
+
+
+class _HarnessGateway:
+    """Minimal offline gateway for deterministic v4 graph integration tests."""
+
+    def __init__(self) -> None:
+        self.revision_events: list[tuple[str, Any]] = []
+
+    def record_revision_event(self, run_id: str, event: Any) -> None:
+        self.revision_events.append((run_id, event))
 
 
 class V4Harness:
@@ -57,9 +103,9 @@ class V4Harness:
         self.revision_id = identity.revision_id
         self.shadow_root = tmp_path / "outputs" / "shadow"
         self.publish_root_sentinel = tmp_path / "outputs" / "publish"
-        self.content_writer_calls: list[dict] = []
         self.critic_calls = 0
         self._stop_after_failures: int | None = None
+        self.gateway = _HarnessGateway()
 
         from src.nodes.v4 import shadow_writer as v4shadow
 
@@ -323,12 +369,6 @@ class V4Harness:
 
         monkeypatch.setattr(v4critic, "aesthetic_critic_node", critic)
 
-        def content_writer_sentinel(state):
-            self.content_writer_calls.append(dict(state))
-            return {"current_node": "CONTENT_WRITER", "data_writed": True}
-
-        monkeypatch.setattr(nodes, "content_writer_node", content_writer_sentinel)
-
     # -- driving ---------------------------------------------------------
 
     def initial_state(self, run_mode: str) -> dict[str, Any]:
@@ -345,7 +385,10 @@ class V4Harness:
         }
 
     def build(self) -> Any:
-        return graph_v4_module.create_graph_v4(checkpointer=InMemorySaver())
+        return graph_v4_module.create_graph_v4(
+            checkpointer=InMemorySaver(),
+            gateway=self.gateway,
+        )
 
     def config(self) -> dict:
         return {
@@ -389,6 +432,47 @@ class V4Harness:
         graph.invoke(self.initial_state(run_mode), config)
         return graph, config
 
+    def run_approved_production_with_writer(self, writer) -> dict[str, Any]:
+        """Execute the real Final Guard and production terminal with ``writer``.
+
+        The approved state is built from the real reviewed v4 fixture, so this
+        path still executes the graph's Final Guard and run-mode conditional
+        edge.  The supplied writer is injected at graph-build time; callers
+        can therefore capture the terminal call without opening a production
+        SQLite/Chroma manager.
+        """
+
+        self.monkeypatch.setattr(
+            graph_v4_module.v4content_writer,
+            "content_writer_v4_node",
+            writer,
+        )
+        graph = graph_v4_module.create_graph_v4(
+            checkpointer=InMemorySaver(serde=_ObjectCheckpointSerializer()),
+            gateway=self.gateway,
+        )
+        config = self.config()
+        approved = approved_terminal_state(self.tmp_path)
+        approved.update(
+            {
+                "run_id": self.thread_id,
+                "workflow_version": "llm_scene_v4",
+                "run_mode": "production",
+                "candidate_id": self.candidate_id,
+                "revision_id": self.revision_id,
+                "revision": 1,
+            }
+        )
+        # Treat the reviewed fixture as the exact Human Review node output;
+        # ``invoke`` then executes the real Final Guard and its production
+        # conditional edge before running the injected writer.
+        graph.update_state(config, approved, as_node="human_review")
+        graph.invoke(None, config)
+        state = graph.get_state(config)
+        values = dict(state.values)
+        values["__next__"] = state.next
+        return values
+
 
 def resume_with_intent(graph, config, intent: dict) -> dict[str, Any]:
     graph.invoke(Command(resume={"intent": intent}), config)
@@ -398,4 +482,143 @@ def resume_with_intent(graph, config, intent: dict) -> dict[str, Any]:
     return values
 
 
-__all__ = ["HarnessStopped", "V4Harness", "resume_with_intent"]
+def approved_terminal_state(tmp_path: Path) -> dict[str, Any]:
+    """Build one complete, approved v4 terminal state for adapter tests.
+
+    The graph harness historically used ``ContentLock.model_dump()`` as its
+    ``publish_package`` stand-in.  That is sufficient for visual routing but
+    not for the business fields consumed by the memory writer.  This fixture
+    keeps the real reviewed contracts, workspace, append-only decision and
+    rendered bytes from :func:`reviewed_state`, then supplies the complete
+    assembler/R2/domain metadata around that exact locked visible copy.
+    """
+
+    from src.domain.models import DomainContext
+    from src.schemas.content_contract import ContentContract
+    from src.schemas.decision import R2ContentSnapShoot, RevisionMeta
+    from src.schemas.r2_output import R2ComplianceAudit, R2Output
+    from src.schemas.topic import TopicItem
+    from src.schemas.topic_signal import CreativeSeed
+    from src.schemas.narrative import NarrativeBeat, NarrativePlan
+    from tests.v4_review_state import reviewed_state
+
+    state, inputs, _workspace, _result = reviewed_state(tmp_path)
+    lock = inputs.content_lock
+    package = lock.model_dump(mode="python")
+    package.update(
+        {
+            "content_contract": ContentContract(
+                audience="护肤人群",
+                trigger_situation="换季出现不适",
+                decision_problem="不知道如何调整护肤步骤",
+                first_screen_promise="看完知道如何调整护肤步骤",
+                screenshot_asset="checklist",
+                proof_asset="none",
+                visual_mode="text_card",
+                content_job="follow_steps",
+                primary_visual_family="step_flow",
+                primary_visual_subject="checklist",
+                proof_mode="none",
+                page_count_hint=len(inputs.render_manifest.pages),
+            ).model_dump(mode="python"),
+            "content_format": "educational_cards",
+            "visual_style": "domain_editorial",
+            "domain": "beauty",
+            "subdomain": "skincare",
+            "content_intent": "how_to",
+            "profile_version": "beauty-v1",
+            "risk_level": "low",
+        }
+    )
+    narrative_plan = NarrativePlan(
+        narrative_form="step_tutorial",
+        beats=[
+            NarrativeBeat(beat_id="beat-1", kind="hook", purpose="先建立判断入口"),
+            NarrativeBeat(beat_id="beat-2", kind="explanation", purpose="说明当前问题"),
+            NarrativeBeat(beat_id="beat-3", kind="steps", purpose="给出执行步骤"),
+            NarrativeBeat(beat_id="beat-4", kind="summary", purpose="收束可保存要点"),
+        ],
+        saveable_beat=NarrativeBeat(
+            beat_id="beat-4", kind="summary", purpose="收束可保存要点"
+        ),
+        closing_mode="focused_question",
+    )
+    snapshot = R2ContentSnapShoot(
+        draft_id="draft-v4-001",
+        revised_title=lock.title,
+        revised_md=lock.content,
+        topic_id=lock.topic_id,
+        topic=lock.topic,
+        angle_id=lock.angle_id,
+        angle=lock.angle,
+        target_group=lock.target_group,
+        core_pain=lock.core_pain,
+        best_cover_copy=lock.cover_copy,
+        narrative_plan=narrative_plan,
+    )
+    state.update(
+        {
+            "publish_package": package,
+            "trends": [
+                TopicItem(
+                    topic_id=lock.topic_id,
+                    topic=lock.topic,
+                    target_group=lock.target_group,
+                    core_pain=lock.core_pain,
+                    hook="先看当前反应再调整",
+                    content_form="educational_cards",
+                    risk_note="不作医疗诊断",
+                    domain="beauty",
+                    subdomain="skincare",
+                    content_intent="how_to",
+                    risk_level="low",
+                    risk_flags=["medical-adjacent"],
+                    content_contract=ContentContract.model_validate(
+                        package["content_contract"]
+                    ),
+                    creative_seed=CreativeSeed(
+                        signal_type="evergreen_context",
+                        signal_name="护肤基础",
+                        why_now="换季需要低门槛调整",
+                        domain_translation="把护肤步骤讲清楚",
+                        evergreen_pain=lock.core_pain,
+                        timely_framing="从当前反应开始",
+                    ),
+                )
+            ],
+            "domain_context": DomainContext(
+                domain="beauty",
+                subdomain="skincare",
+                classification_source="explicit",
+                classification_confidence=1.0,
+                profile_version="beauty-v1",
+                risk_level="low",
+            ),
+            "r2_output": R2Output(
+                content_snapshot=snapshot,
+                compliance_audit=R2ComplianceAudit(
+                    compliance_status="fully_compliant",
+                    block_publish=False,
+                    matched_policy_rules=["beauty-v1"],
+                ),
+                revision_meta=RevisionMeta(
+                    revision_id="r2-v4-001",
+                    round=1,
+                    diff_summary=[],
+                    next_actions=[],
+                ),
+            ),
+        }
+    )
+    from src.visual_design.v4.tokens import get_family_tokens
+
+    state["family_tokens"] = get_family_tokens(inputs.visual_direction_plan.template_family)
+    return state
+
+
+__all__ = [
+    "HarnessStopped",
+    "V4Harness",
+    "approved_terminal_state",
+    "resume_with_intent",
+]

@@ -88,11 +88,29 @@ def test_existing_run_mode_mismatch_is_rejected_before_graph_access(registry):
         )
 
 
-def test_missing_thread_defaults_to_v3_production_without_mutating_registry(registry):
+def test_missing_thread_defaults_to_v4_production_without_mutating_registry(registry):
     context = select_workflow_context(registry, "old-checkpoint", None, None)
 
-    assert context == WorkflowContext("llm_scene_v3", "production")
+    assert context == WorkflowContext("llm_scene_v4", "production")
     assert registry.get_by_thread_id("old-checkpoint") is None
+
+
+def test_historical_run_is_rejected_before_any_graph_factory_access(registry):
+    run = registry.create_run(
+        "old-checkpoint",
+        workflow_version="llm_scene_v3",
+        status="interrupted",
+    )
+    calls: list[str] = []
+    factories = {
+        "llm_scene_v3": lambda: calls.append("build-v3") or OrderedGraph("v3", calls),
+        "llm_scene_v4": lambda: calls.append("build-v4") or OrderedGraph("v4", calls),
+    }
+
+    with pytest.raises(RunRegistryError, match="old checkpoint.*remove"):
+        build_graph_for_run(run, factories)
+
+    assert calls == []
 
 
 def test_main_import_does_not_require_v4_graph_module(monkeypatch):
@@ -149,7 +167,6 @@ def test_main_builds_persisted_graph_before_first_checkpoint_read(monkeypatch, t
 
     monkeypatch.setattr(main_module, "RUN_REGISTRY_PATH", path)
     monkeypatch.setattr(main_module, "select_workflow_context", selecting_context)
-    monkeypatch.setattr(main_module, "_create_v3_graph", lambda: pytest.fail("v3 graph must not build"))
     monkeypatch.setattr(
         main_module,
         "_create_v4_graph",

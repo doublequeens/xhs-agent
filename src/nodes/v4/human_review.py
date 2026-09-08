@@ -11,6 +11,7 @@ from src.review.v4_decisions import (
     HumanReviewActionResultV4,
     HumanReviewDecisionError,
     route_after_human_review_v4,
+    resume_human_review_decision,
     submit_human_review_intent,
 )
 from src.review.v4_workspace import (
@@ -241,6 +242,15 @@ def human_review_node(
     validate_review_workspace_inputs(inputs)
     rendered_assets = read_rendered_asset_evidence(inputs)
     resume = interrupt(_interrupt_payload(inputs, workspace, rendered_assets))
+    if isinstance(resume, Mapping) and "review_reference" in resume:
+        result: HumanReviewActionResultV4 = resume_human_review_decision(
+            workspace,
+            inputs,
+            resume["review_reference"],
+            revision_history=state.get("revision_history_v4", ()),
+            current_package=state.get("publish_package"),
+        )
+        return dict(result.state_patch)
     if resume is None:
         from src.review.v4_workspace import read_review_intent
 

@@ -88,6 +88,20 @@ def test_v4_visual_topology_has_no_page_designer_or_design_reviser():
     assert {"content_writer", "shadow_artifact_writer"} <= nodes
 
 
+def test_v4_graph_resolves_the_v4_writer_module_attribute_at_build_time(monkeypatch):
+    from src.nodes.v4 import content_writer as v4content_writer
+    from src.graph_v4 import create_graph_v4
+
+    def sentinel(_state):
+        return {"data_writed": True}
+
+    monkeypatch.setattr(v4content_writer, "content_writer_v4_node", sentinel)
+    graph = create_graph_v4(checkpointer=InMemorySaver())
+
+    node = graph.get_graph().nodes["content_writer"].data
+    assert node.func is sentinel
+
+
 def test_v4_graph_keeps_every_shared_content_chain_node():
     from src.graph_v4 import create_graph_v4
 
@@ -176,49 +190,3 @@ def test_composition_planning_node_selects_programs_and_fails_closed(tmp_path):
 
     with _pytest.raises(ValueError):
         composition_planning_node({"page_brief_set": inputs.page_brief_set})
-
-
-def test_extract_v3_assembler_copy_validates_profile_and_missing_copy(monkeypatch):
-    import main as main_module
-
-    class _State:
-        def __init__(self, values):
-            self.values = values
-
-    class _Graph:
-        def __init__(self, values):
-            self._values = values
-
-        def get_state(self, config):
-            assert config["configurable"]["thread_id"] == "src"
-            return _State(self._values)
-
-    valid = {
-        "title": "标题",
-        "content": "正文",
-        "hashtags": [],
-        "focus_keyword": "kw",
-        "topic": "t",
-        "angle": "a",
-        "cover_copy": "c",
-        "domain": "beauty",
-        "profile_version": "beauty-v1",
-    }
-    monkeypatch.setattr(main_module, "_create_v3_graph", lambda: _Graph({"publish_package": valid}))
-    extracted = main_module._extract_v3_assembler_copy("src")
-    assert extracted == valid
-    monkeypatch.setattr(
-        main_module, "_create_v3_graph", lambda: _Graph({"publish_package": {"title": "无元数据"}})
-    )
-    import pytest as _pytest
-
-    with _pytest.raises(Exception):
-        main_module._extract_v3_assembler_copy("src")
-    monkeypatch.setattr(main_module, "_create_v3_graph", lambda: _Graph({}))
-    assert main_module._extract_v3_assembler_copy("src") is None
-    monkeypatch.setattr(
-        main_module,
-        "_create_v3_graph",
-        lambda: _Graph({"publish_package": {}}),
-    )
-    assert main_module._extract_v3_assembler_copy("src") is None

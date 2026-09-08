@@ -59,6 +59,62 @@ class FakeScopedVectorMemory:
         ]
 
 
+def test_build_vector_metadata_preserves_scalar_keys_and_optional_metrics():
+    manager = XHSMemoryManager(":memory:")
+    row = {
+        "content_id": "content-v4",
+        "status": "reviewed",
+        "topic": "防晒",
+        "angle": "通勤",
+        "title": "防晒三步",
+        "target_group": "上班族",
+        "created_at": "2026-09-08T12:00:00+08:00",
+        "published_at": None,
+        "performance_level": None,
+        "domain": "beauty",
+        "subdomain": "skincare",
+        "content_intent": "how_to",
+        "profile_version": "beauty-v1",
+        "risk_level": "low",
+        "views": 100,
+        "likes": 10,
+        "saves": 5,
+        "comments": 2,
+        "shares": 1,
+        "followers_gained": 3,
+        "save_rate": 0.05,
+        "engagement_rate": 0.18,
+        "like_rate": 0.1,
+    }
+
+    metadata = manager._build_vector_metadata(row)
+
+    assert metadata == {
+        "content_id": "content-v4",
+        "status": "reviewed",
+        "topic": "防晒",
+        "angle": "通勤",
+        "title": "防晒三步",
+        "target_group": "上班族",
+        "created_at": "2026-09-08T12:00:00+08:00",
+        "published_at": "",
+        "performance_level": "unknown",
+        "domain": "beauty",
+        "subdomain": "skincare",
+        "content_intent": "how_to",
+        "profile_version": "beauty-v1",
+        "risk_level": "low",
+        "views": 100,
+        "likes": 10,
+        "saves": 5,
+        "comments": 2,
+        "shares": 1,
+        "followers_gained": 3,
+        "save_rate": 0.05,
+        "engagement_rate": 0.18,
+    }
+
+
 def _seed_legacy_structured_row(
     db_path: Path,
     *,

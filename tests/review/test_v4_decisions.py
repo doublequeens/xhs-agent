@@ -11,14 +11,23 @@ from pathlib import Path
 
 import pytest
 
+from src.review import v4_decisions
 from src.review.v4_decisions import (
     HumanReviewDecisionError,
     clear_human_review_route_context_v4,
+    resume_human_review_decision,
     route_after_human_review_v4,
     submit_human_review_intent,
     verify_human_review_decision,
 )
-from src.review.v4_workspace import build_review_workspace
+from src.review.v4_workspace import (
+    ReviewBindingError,
+    build_review_workspace,
+    load_review_workspace,
+    read_review_intent,
+    write_review_intent,
+)
+from src.schemas.v4.content import canonical_json_v4
 from src.schemas.v4.critique import (
     AestheticIssueV4,
     CarouselAestheticEvaluationV4,
@@ -393,6 +402,77 @@ def test_replay_and_record_tampering_fail_closed(tmp_path):
         verify_human_review_decision(result.decision, result.reference, workspace, inputs)
 
 
+def test_divergent_retry_preserves_sealed_intent_and_resume_ignores_mutable_intake(tmp_path):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+    original = _submit(workspace, inputs, HumanReviewIntentV4(action="APPROVE"))
+    record = inputs.artifact_paths.revision_root / "human-review-decision.json"
+    sealed = inputs.artifact_paths.revision_root / "human-review-intent.json"
+    original_record = record.read_bytes()
+    original_sealed = sealed.read_bytes()
+
+    divergent = HumanReviewIntentV4(
+        action="REQUEST_REVISION",
+        feedback="重启后的不同提交不应覆盖原始审核意图。",
+    )
+    write_review_intent(workspace, divergent)
+    with pytest.raises(HumanReviewDecisionError, match="sealed human review intent"):
+        _submit(workspace, inputs, divergent, decision_id="divergent-retry")
+
+    assert record.read_bytes() == original_record
+    assert sealed.read_bytes() == original_sealed
+    restarted = load_review_workspace(inputs.artifact_paths, workspace.reference)
+    resumed = resume_human_review_decision(restarted, inputs, original.reference)
+    assert resumed.decision == original.decision
+    assert resumed.route == "final_policy_guard"
+
+
+def test_divergent_sidecar_race_fails_before_terminal_mutation(tmp_path, monkeypatch):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+    original_append = v4_decisions._append_decision_record
+
+    def fail_append(*_args, **_kwargs):
+        raise HumanReviewDecisionError("injected append failure")
+
+    monkeypatch.setattr("src.review.v4_decisions._append_decision_record", fail_append)
+    with pytest.raises(HumanReviewDecisionError, match="injected append failure"):
+        _submit(workspace, inputs, HumanReviewIntentV4(action="APPROVE"))
+    monkeypatch.setattr("src.review.v4_decisions._append_decision_record", original_append)
+
+    divergent = HumanReviewIntentV4(
+        action="REQUEST_REVISION",
+        feedback="并发的不同提交必须在终端记录前失败。",
+    )
+    with pytest.raises(HumanReviewDecisionError, match="sealed human review intent"):
+        _submit(workspace, inputs, divergent, decision_id="race-divergent")
+    assert not (inputs.artifact_paths.revision_root / "human-review-decision.json").exists()
+
+
+def test_same_intent_retry_after_precreated_sidecar_can_append_decision(tmp_path, monkeypatch):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+    original_append = v4_decisions._append_decision_record
+
+    def fail_append(*_args, **_kwargs):
+        raise HumanReviewDecisionError("injected append failure")
+
+    monkeypatch.setattr("src.review.v4_decisions._append_decision_record", fail_append)
+    with pytest.raises(HumanReviewDecisionError, match="injected append failure"):
+        _submit(workspace, inputs, HumanReviewIntentV4(action="APPROVE"))
+    monkeypatch.setattr("src.review.v4_decisions._append_decision_record", original_append)
+
+    result = _submit(
+        workspace,
+        inputs,
+        HumanReviewIntentV4(action="APPROVE"),
+        decision_id="retry-after-seal",
+    )
+    assert result.decision.decision_id == "retry-after-seal"
+    assert (inputs.artifact_paths.revision_root / "human-review-intent.json").is_file()
+    assert (inputs.artifact_paths.revision_root / "human-review-decision.json").is_file()
+
+
 def test_terminal_record_is_append_once_under_concurrent_submissions(tmp_path):
     inputs = _inputs(tmp_path)
     workspace = build_review_workspace(inputs)
@@ -501,6 +581,101 @@ def test_visible_copy_verification_binds_exact_resulting_r2_package(tmp_path):
             inputs,
             current_package=unrelated,
         )
+
+
+def test_visible_copy_intent_survives_submit_and_workspace_reload(tmp_path):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+    package = _package(inputs)
+    result = _submit(
+        workspace,
+        inputs,
+        HumanReviewIntentV4(
+            action="VISIBLE_COPY_EDIT",
+            visible_copy_payload=json.dumps({"title": "重启后仍可见的标题"}, ensure_ascii=False),
+        ),
+        current_package=package,
+    )
+
+    restarted = load_review_workspace(inputs.artifact_paths, workspace.reference)
+    persisted_intent = read_review_intent(restarted)
+    resumed = resume_human_review_decision(
+        restarted,
+        inputs,
+        result.reference,
+        current_package=package,
+    )
+
+    assert resumed.decision == result.decision
+    assert (restarted.root / "decision.json").read_bytes() == canonical_json_v4(
+        persisted_intent.model_dump(mode="json")
+    ).encode("utf-8")
+    assert resumed.edited_publish_package["title"] == "重启后仍可见的标题"
+    assert (
+        resumed.decision.visible_copy_result_sha256
+        == result.decision.visible_copy_result_sha256
+    )
+
+
+def test_visible_copy_resume_ignores_changed_mutable_intake(tmp_path):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+    package = _package(inputs)
+    result = _submit(
+        workspace,
+        inputs,
+        HumanReviewIntentV4(
+            action="VISIBLE_COPY_EDIT",
+            visible_copy_payload=json.dumps({"title": "原始可见标题"}, ensure_ascii=False),
+        ),
+        current_package=package,
+    )
+
+    restarted = load_review_workspace(inputs.artifact_paths, workspace.reference)
+    write_review_intent(
+        restarted,
+        HumanReviewIntentV4(
+            action="VISIBLE_COPY_EDIT",
+            visible_copy_payload=json.dumps({"title": "被篡改的可见标题"}, ensure_ascii=False),
+        ),
+    )
+    resumed = resume_human_review_decision(
+        restarted,
+        inputs,
+        result.reference,
+        current_package=package,
+    )
+
+    assert resumed.edited_publish_package["title"] == "原始可见标题"
+    assert resumed.decision.visible_copy_result_sha256 == result.decision.visible_copy_result_sha256
+
+
+def test_intake_persistence_failure_precedes_terminal_append(tmp_path, monkeypatch):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+
+    def fail_persist(*_args, **_kwargs):
+        raise ReviewBindingError("injected intake write failure")
+
+    monkeypatch.setattr("src.review.v4_decisions.write_review_intent", fail_persist)
+    with pytest.raises(HumanReviewDecisionError, match="persisted before terminal append"):
+        _submit(workspace, inputs, HumanReviewIntentV4(action="APPROVE"))
+    assert not (inputs.artifact_paths.revision_root / "human-review-decision.json").exists()
+
+
+def test_sealed_intent_failure_precedes_mutable_intake_and_terminal_append(tmp_path, monkeypatch):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+
+    def fail_seal(*_args, **_kwargs):
+        raise HumanReviewDecisionError("injected sidecar write failure")
+
+    monkeypatch.setattr("src.review.v4_decisions._seal_review_intent", fail_seal)
+    with pytest.raises(HumanReviewDecisionError, match="sidecar write failure"):
+        _submit(workspace, inputs, HumanReviewIntentV4(action="APPROVE"))
+    assert not (inputs.artifact_paths.revision_root / "human-review-intent.json").exists()
+    assert not (inputs.artifact_paths.revision_root / "human-review-decision.json").exists()
+    assert read_review_intent(workspace).action == "APPROVE"
 
 
 def test_route_helper_rejects_forged_or_stale_verified_action_evidence(tmp_path):

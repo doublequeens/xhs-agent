@@ -1,8 +1,8 @@
 # 编辑图文契约
 
-`llm_scene_v3` 动态视觉生产路径以 Pydantic 合同连接内容原子化、视觉导演、素材、设计、渲染、QA、审核和发布阶段。生产代码中只有 `src/editorial_carousel/legacy.py` 负责旧 v1/v2 checkpoint 的迁移适配；它不能重新启用旧的固定卡片渲染路径，相关旧名称（`VisualPlan`、`CarouselPayload`、`ResolvedVariant`、`modern_v2`、`recommended_frame_count`、`visual_strategy_planner`、`storyboard_generator`、`carousel_qa`、`editorial_carousel_renderer`）只允许出现在历史 spec、checkpoint 迁移说明和断言其不存在的测试中。
+本文件下方的 v3 表格是历史契约记录，不是当前生产路径。当前新 run 固定使用 `llm_scene_v4`；生产代码中只有历史兼容边界保留旧名称和迁移说明，不能重新启用旧的固定卡片渲染路径。相关旧名称（`VisualPlan`、`CarouselPayload`、`ResolvedVariant`、`modern_v2`、`recommended_frame_count`、`visual_strategy_planner`、`storyboard_generator`、`carousel_qa`、`editorial_carousel_renderer`）只允许出现在历史 spec、checkpoint 迁移说明和断言其不存在的测试中。
 
-## v3 合同 producer/consumer
+## 历史 v3 合同 producer/consumer（冻结记录）
 
 | Contract | Producer | Consumer | Required invariant |
 | --- | --- | --- | --- |
@@ -54,9 +54,9 @@ Final Guard 仍在 Human Review 之后执行，硬门每个 attestation：审美
 
 ## 迁移边界
 
-旧运行的迁移边界只有 `src/editorial_carousel/legacy.py`。迁移器把可识别的旧 v1/v2 状态丢弃旧视觉槽位、标记 `llm_scene_v3`、在 `assembler` 之后重新进入图，由 `content_atomizer → visual_director` 重新派生视觉计划；业务节点不得直接依赖删除的旧 text-card 合同或旧 prompt，迁移器也不执行旧 node 或把旧固定布局转换成 scene graph。
+旧运行不属于当前 v4 恢复面。`src/editorial_carousel/legacy.py` 仅保留历史兼容代码和断言；未知或旧 v1/v2/v3 checkpoint fail-closed，用户可在确认不再需要后自行删除，系统不会迁移或重建。v3 物理代码退休是独立后续计划；业务节点不得直接依赖删除的旧 text-card 合同或旧 prompt。
 
-## llm_scene_v4 合同（预发布；默认仍为 llm_scene_v3）
+## llm_scene_v4 合同（当前生产）
 
 v4 视觉链以自己的严格冻结 Pydantic 合同连接语义建模、作者化、素材、构图、布局、渲染、审美复核、人工审核、Final Guard 和发布。所有合同自绑定 `canonical_sha256`；在图内每个 checkpoint 跳变后，消费边界（human review、critic 路由、revision）都通过 canonical JSON 重验证重建合同——LangGraph 序列化器会把 pydantic 合同重建为"类保留、嵌套 dict/列表"的半成品，身份检查不足以信任。
 
@@ -82,5 +82,6 @@ v4 视觉链以自己的严格冻结 Pydantic 合同连接语义建模、作者�
 
 - **可见文字零改写**与 v3 相同：视觉阶段只能换行、分组、强调、按语义边界分页；`VISIBLE_COPY_EDIT` 走公共失效 seam 清空全部视觉合同与 atoms 回 R2。
 - **修订预算类型化**（Task 14）：`NormalizedFailureV4`/`RevisionRequestV4`/`RevisionEventV4` 携带 fingerprint 与升级阶梯；同一 fingerprint 第三次出现（非 LAYOUT 第二次）耗尽候选并 `VisualExecutionInterrupted`；预算在 checkpoint 状态中持久，v4 恢复不重置。
-- **审核决定是信任根**：`route_after_human_review_v4` 对 Mapping 和 action result 两种入口都在返回路由前调用公共 verifier 重开 append-only 记录、外部 workspace 引用与当前合同/字节；自洽 route evidence 只是审计传输，不是授权 capability。
+- **审核决定是信任根**：`route_after_human_review_v4` 对 Mapping 和 action result 两种入口都在返回路由前调用公共 verifier 重开 append-only 记录、外部 workspace 引用与当前合同/字节；checkpoint 恢复先以 canonical JSON 重验证决定/reference（包括 tuple-valued asset decisions），再进入 Final Guard。`--resume RUN --review-reference reference.json` 只重用既有决定，不会第二次追加；当前 mutable intent 必须与五种 action 的决定、资产拒绝集合或 visible-copy payload/result hashes 完全一致。自洽 route evidence 只是审计传输，不是授权 capability。
 - **G4 发布门阈值预声明**在 quality manifest 的 `campaign` 节（≥10 主题、≥75 页、≥0.80 better-or-equal、≤14 尝试、≤2 审美修订、≤60s 请求时限），`evaluate_release_gate` 读取且调用方不可放宽；盲评 payload 完全匿名（无版本/主题泄漏），身份映射单独保存。
+- **当前 cutover 状态**：G4 比较战役未执行、未通过，当前没有 comparative baseline；项目所有者已授权直接切换到 v4。`--campaign` 仅存在于 `tests/integration/render_v4_shadow_review.py` 的另行授权工具中，不能被正常生产 CLI 调用。

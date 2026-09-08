@@ -40,6 +40,28 @@ def test_main_imports_without_provider_stubs_or_api_keys():
     assert result.stdout == ""
 
 
+def test_main_checkpoint_helpers_do_not_require_exports_from_v3_graph():
+    result = _run_clean_python(
+        "\n".join(
+            [
+                "import sys",
+                "from types import ModuleType",
+                "graph = ModuleType('src.graph')",
+                "graph.create_graph = lambda: object()",
+                "sys.modules['src.graph'] = graph",
+                "import main",
+                "from src.visual_runtime import checkpointing",
+                "assert main.DEFAULT_CHECKPOINT_PATH is checkpointing.DEFAULT_CHECKPOINT_PATH",
+                "assert main.delete_all_checkpoints is checkpointing.delete_all_checkpoints",
+                "assert main.delete_checkpoint_thread is checkpointing.delete_checkpoint_thread",
+            ]
+        )
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
 def test_real_graph_constructs_without_model_instantiation():
     result = _run_clean_python(
         "\n".join(

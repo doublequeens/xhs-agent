@@ -19,9 +19,6 @@ def _load_main(monkeypatch):
     models.set_default_provider = lambda _provider: None
     graph = ModuleType("src.graph")
     graph.create_graph = lambda: object()
-    graph.DEFAULT_CHECKPOINT_PATH = Path("checkpoints.sqlite")
-    graph.delete_checkpoint_thread = lambda _thread_id, _path=None: None
-    graph.delete_all_checkpoints = lambda _path=None: 0
     memory_memory_manager = ModuleType("memory.memory_manager")
 
     class FakeMemoryManager:
@@ -1048,14 +1045,14 @@ def test_main_initial_state_defaults_to_interactive(monkeypatch, tmp_path):
             return iter(())
 
     monkeypatch.setattr(main, "XHSMemoryManager", FakeMemoryManager)
-    monkeypatch.setattr(main, "create_graph", lambda: FakeGraph())
+    monkeypatch.setattr(main, "_create_v4_graph", lambda: FakeGraph())
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", tmp_path / "agent_runs.sqlite")
 
-    def fake_load_run_state(graph, config, initial_state):
+    def fake_load_versioned_run(graph, config, initial_state, **_kwargs):
         captured["initial_state"] = initial_state
         return SimpleNamespace(values={}, next=()), initial_state
 
-    monkeypatch.setattr(main, "load_run_state", fake_load_run_state)
+    monkeypatch.setattr(main, "load_versioned_run", fake_load_versioned_run)
     monkeypatch.setattr("sys.argv", ["main.py", "--focus_keyword", "改善睡眠"])
 
     main.main()
@@ -1065,7 +1062,7 @@ def test_main_initial_state_defaults_to_interactive(monkeypatch, tmp_path):
     assert captured["initial_state"]["visual_direction_plan"] is None
     assert captured["initial_state"]["asset_manifest"] is None
     assert captured["initial_state"]["render_manifest"] is None
-    assert captured["initial_state"]["editorial_workflow_version"] == "llm_scene_v3"
+    assert captured["initial_state"]["editorial_workflow_version"] == "llm_scene_v4"
     assert (
         captured["initial_state"]["creator_profile"].profile_id
         == "commuting_beauty_women_v1"
@@ -1081,12 +1078,159 @@ def test_parse_cli_args_makes_new_resume_and_thread_id_mutually_exclusive(monkey
     assert exc_info.value.code == 2
 
 
+def test_create_new_v4_run_persists_identity_before_graph_selection(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / "agent_runs.sqlite")
+
+    run = main.create_new_v4_run(
+        registry,
+        thread_id="new-v4",
+        focus_keyword="防晒",
+    )
+
+    assert run.workflow_version == "llm_scene_v4"
+    assert run.run_mode == "production"
+    assert run.execution_state == "RUNNING"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, True), ("0", True), ("1", False)],
+)
+def test_new_runs_enabled_accepts_only_enabled_values(monkeypatch, value, expected):
+    main = _load_main(monkeypatch)
+    environ = {} if value is None else {"XHS_AGENT_DISABLE_NEW_RUNS": value}
+
+    assert main.new_runs_enabled(environ) is expected
+
+
+@pytest.mark.parametrize("value", ["", "true", "2", " 1", "01"])
+def test_new_runs_enabled_rejects_invalid_values_before_new_state(monkeypatch, value):
+    main = _load_main(monkeypatch)
+
+    with pytest.raises(RunRegistryError, match="XHS_AGENT_DISABLE_NEW_RUNS must be 0 or 1"):
+        main.new_runs_enabled({"XHS_AGENT_DISABLE_NEW_RUNS": value})
+
+
+def test_disable_new_runs_blocks_creation_without_registry_mutation(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry_path = tmp_path / "runs.sqlite"
+    monkeypatch.setattr(main, "RUN_REGISTRY_PATH", registry_path)
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+    monkeypatch.setattr("sys.argv", ["main.py", "--new"])
+    monkeypatch.setattr(main, "build_thread_id", lambda *_args, **_kwargs: pytest.fail("kill switch must run before thread-id generation"))
+
+    with pytest.raises(SystemExit) as stopped:
+        main.main()
+
+    assert stopped.value.code == 1
+    registry = RunRegistry(registry_path)
+    try:
+        assert registry.list_recent(20) == []
+    finally:
+        registry.close()
+
+
+def test_disable_new_runs_does_not_block_v4_resume(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    run = registry.create_run(
+        "resume-v4",
+        workflow_version="llm_scene_v4",
+        execution_state="INTERRUPTED_RETRYABLE",
+    )
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+
+    resumed = main.select_run(
+        registry,
+        main.parse_cli_args(["--resume", run.thread_id]),
+    )
+
+    assert resumed == (run.thread_id, False)
+    assert registry.get_by_thread_id(run.thread_id).execution_state == "RUNNING"
+
+
+def test_disable_new_runs_blocks_interactive_new_without_registry_mutation(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    registry.create_run("existing-v4", workflow_version="llm_scene_v4")
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+    monkeypatch.setattr(main, "build_thread_id", lambda *_args, **_kwargs: pytest.fail("kill switch must run before thread-id generation"))
+
+    with pytest.raises(RunRegistryError, match="new v4 runs are disabled"):
+        main.select_run(
+            registry,
+            main.parse_cli_args([]),
+            input_fn=lambda _prompt: "n",
+        )
+
+    assert len(registry.list_recent(20)) == 1
+
+
+def test_disable_new_runs_blocks_no_resumable_fallback_without_registry_mutation(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / "runs.sqlite")
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+    monkeypatch.setattr(main, "build_thread_id", lambda *_args, **_kwargs: pytest.fail("kill switch must run before thread-id generation"))
+
+    with pytest.raises(RunRegistryError, match="new v4 runs are disabled"):
+        main.select_run(registry, main.parse_cli_args([]))
+
+    assert registry.list_recent(20) == []
+
+
+def test_disable_new_runs_keeps_runs_listing_available(monkeypatch, tmp_path, capsys):
+    main = _load_main(monkeypatch)
+    registry_path = tmp_path / "runs.sqlite"
+    registry = RunRegistry(registry_path)
+    registry.create_run("existing-v4", "通勤防晒", workflow_version="llm_scene_v4")
+    registry.close()
+    monkeypatch.setattr(main, "RUN_REGISTRY_PATH", registry_path)
+    monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
+    monkeypatch.setattr(main, "XHSMemoryManager", lambda *_args: pytest.fail("--runs must not construct memory"))
+    monkeypatch.setattr(main, "_create_v4_graph", lambda: pytest.fail("--runs must not build graph"))
+    monkeypatch.setattr("sys.argv", ["main.py", "--runs"])
+
+    main.main()
+
+    assert "通勤防晒" in capsys.readouterr().out
+
+
+def test_removed_workflow_selectors_are_rejected(monkeypatch):
+    main = _load_main(monkeypatch)
+
+    with pytest.raises(SystemExit):
+        main.parse_cli_args(["--visual-workflow", "llm_scene_v3"])
+    with pytest.raises(SystemExit):
+        main.parse_cli_args(["--shadow-v4-from", "12"])
+
+
+def test_resume_of_historical_row_fails_before_mutating_it(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / "agent_runs.sqlite")
+    run = registry.create_run(
+        "old-v3",
+        workflow_version="llm_scene_v3",
+        status="interrupted",
+    )
+    before = registry.get_by_thread_id(run.thread_id)
+
+    with pytest.raises(RunRegistryError, match="old checkpoint.*remove"):
+        main.select_run(registry, main.parse_cli_args(["--resume", run.thread_id]))
+
+    assert registry.get_by_thread_id(run.thread_id) == before
+
+
 def test_default_selection_shows_business_summary_and_reuses_chosen_thread(monkeypatch, tmp_path, capsys):
     main = _load_main(monkeypatch)
     registry = RunRegistry(tmp_path / "agent_runs.sqlite")
     older = registry.create_run("thread-older", "旧关键词")
     chosen = registry.create_run("thread-newer", "通勤防晒")
-    registry.update_run(chosen.thread_id, status="interrupted", title="防晒后底妆卡粉怎么办")
+    registry.update_run(
+        chosen.thread_id,
+        execution_state="INTERRUPTED_RETRYABLE",
+        title="防晒后底妆卡粉怎么办",
+    )
     args = main.parse_cli_args([])
 
     selection = main.select_run(registry, args, input_fn=lambda _prompt: str(chosen.run_id))
@@ -1114,10 +1258,10 @@ def test_resume_accepts_run_id_or_full_thread_id(monkeypatch, tmp_path):
     main = _load_main(monkeypatch)
     registry = RunRegistry(tmp_path / "agent_runs.sqlite")
     run = registry.create_run("full-thread-id", "通勤防晒")
-    registry.update_run(run.thread_id, status="interrupted")
+    registry.update_run(run.thread_id, execution_state="INTERRUPTED_RETRYABLE")
 
     assert main.select_run(registry, main.parse_cli_args(["--resume", str(run.run_id)])) == (run.thread_id, False)
-    registry.update_run(run.thread_id, status="interrupted")
+    registry.update_run(run.thread_id, execution_state="INTERRUPTED_RETRYABLE")
     assert main.select_run(registry, main.parse_cli_args(["--resume", run.thread_id])) == (run.thread_id, False)
 
 
@@ -1159,7 +1303,12 @@ def test_v4_resume_uses_execution_state_and_preserves_waiting_human(monkeypatch,
     )
     assert registry.get_by_thread_id(retry.thread_id).execution_state == "RUNNING"
 
-    assert main.select_run(registry, main.parse_cli_args(["--resume", waiting.thread_id])) == (
+    assert main.select_run(
+        registry,
+        main.parse_cli_args(
+            ["--resume", waiting.thread_id, "--review-reference", "reference.json"]
+        ),
+    ) == (
         waiting.thread_id,
         False,
     )
@@ -1173,8 +1322,8 @@ def test_resume_prefers_exact_numeric_thread_id_over_run_id_collision(monkeypatc
     registry = RunRegistry(tmp_path / "agent_runs.sqlite")
     unrelated = registry.create_run("thread-unrelated", "旧任务")
     numeric_thread = registry.create_run("1", "数字线程")
-    registry.update_run(unrelated.thread_id, status="interrupted")
-    registry.update_run(numeric_thread.thread_id, status="interrupted")
+    registry.update_run(unrelated.thread_id, execution_state="INTERRUPTED_RETRYABLE")
+    registry.update_run(numeric_thread.thread_id, execution_state="INTERRUPTED_RETRYABLE")
 
     selection = main.select_run(registry, main.parse_cli_args(["--resume", "1"]))
 
@@ -1248,7 +1397,6 @@ def test_runs_exits_before_memory_manager_or_graph(monkeypatch, tmp_path, capsys
     registry.close()
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", registry_path)
     monkeypatch.setattr(main, "XHSMemoryManager", lambda *_args: pytest.fail("memory should not be constructed"))
-    monkeypatch.setattr(main, "create_graph", lambda: pytest.fail("graph should not be constructed"))
     monkeypatch.setattr("sys.argv", ["main.py", "--runs"])
 
     main.main()
@@ -1266,7 +1414,6 @@ def test_runs_verbose_prints_full_ids_and_limits_output_to_twenty(monkeypatch, t
     registry.close()
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", registry_path)
     monkeypatch.setattr(main, "XHSMemoryManager", lambda *_args: pytest.fail("memory should not be constructed"))
-    monkeypatch.setattr(main, "create_graph", lambda: pytest.fail("graph should not be constructed"))
     monkeypatch.setattr("sys.argv", ["main.py", "--runs", "--verbose"])
 
     main.main()
@@ -1313,7 +1460,7 @@ def test_main_marks_timeout_interrupted_with_truncated_reason(monkeypatch, tmp_p
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", path)
     monkeypatch.setattr(main, "select_run", lambda *_args, **_kwargs: (run.thread_id, False))
     monkeypatch.setattr(main, "XHSMemoryManager", lambda *_args: SimpleNamespace(init_db=lambda *_: None))
-    monkeypatch.setattr(main, "create_graph", lambda: SimpleNamespace(
+    monkeypatch.setattr(main, "_create_v4_graph", lambda: SimpleNamespace(
         get_state=lambda _config: SimpleNamespace(
             values={"domain_context": {"domain": "beauty"}, "trends": []},
             next=("node",),
@@ -1398,18 +1545,25 @@ def test_v4_waiting_resume_marks_checkpoint_bootstrap_failure_retryable(monkeypa
     check.close()
 
 
-def test_v4_waiting_resume_preserves_state_only_for_review_input_failure(
+def test_v4_waiting_resume_requires_external_reference_and_preserves_waiting_state(
     monkeypatch, tmp_path
 ):
     main = _load_main(monkeypatch)
     path = tmp_path / "agent_runs.sqlite"
     registry = RunRegistry(path)
-    run = registry.create_run(
-        "v4-waiting-review-input",
+    missing_reference_run = registry.create_run(
+        "v4-waiting-missing-reference",
+        workflow_version="llm_scene_v4",
+        execution_state="WAITING_HUMAN",
+    )
+    invalid_reference_run = registry.create_run(
+        "v4-waiting-invalid-reference",
         workflow_version="llm_scene_v4",
         execution_state="WAITING_HUMAN",
     )
     registry.close()
+    invalid_reference = tmp_path / "invalid-reference.json"
+    invalid_reference.write_text("{}", encoding="utf-8")
 
     state = SimpleNamespace(
         values={
@@ -1419,19 +1573,9 @@ def test_v4_waiting_resume_preserves_state_only_for_review_input_failure(
         next=("human_review",),
     )
 
-    class Interrupt:
-        value = {
-            "kind": "publish_review",
-            "message": "请审核",
-            "publish_package": {"title": "待审核"},
-        }
-
     class FakeGraph:
         def get_state(self, _config):
             return state
-
-        def stream(self, *_args, **_kwargs):
-            yield {"__interrupt__": [Interrupt()]}
 
     class MemoryManager:
         def __init__(self, *_args, **_kwargs):
@@ -1443,24 +1587,29 @@ def test_v4_waiting_resume_preserves_state_only_for_review_input_failure(
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", path)
     monkeypatch.setattr(main, "_create_v4_graph", lambda: FakeGraph())
     monkeypatch.setattr(main, "XHSMemoryManager", MemoryManager)
-    monkeypatch.setattr(
-        main,
-        "collect_interrupt_response",
-        lambda _payload: (_ for _ in ()).throw(
-            ValueError("review input failed")
+    cases = (
+        (["--thread-id", missing_reference_run.thread_id], missing_reference_run.thread_id),
+        (
+            [
+                "--resume",
+                invalid_reference_run.thread_id,
+                "--review-reference",
+                str(invalid_reference),
+            ],
+            invalid_reference_run.thread_id,
         ),
     )
-    monkeypatch.setattr("sys.argv", ["main.py", "--thread-id", run.thread_id])
+    for argv, thread_id in cases:
+        monkeypatch.setattr("sys.argv", ["main.py", *argv])
+        with pytest.raises(SystemExit) as exc_info:
+            main.main()
 
-    with pytest.raises(SystemExit) as exc_info:
-        main.main()
-
-    assert exc_info.value.code == 1
-    check = RunRegistry(path)
-    waiting = check.get_by_thread_id(run.thread_id)
-    assert waiting.execution_state == "WAITING_HUMAN"
-    assert waiting.error_summary == "ValueError: review input failed"
-    check.close()
+        assert exc_info.value.code == 1
+        check = RunRegistry(path)
+        waiting = check.get_by_thread_id(thread_id)
+        assert waiting.execution_state == "WAITING_HUMAN"
+        assert "reference" in waiting.error_summary.lower()
+        check.close()
 
 
 def test_review_interrupt_remains_awaiting_review_when_input_stops(monkeypatch, tmp_path):
@@ -1535,7 +1684,7 @@ def test_v4_terminal_export_false_is_retryable_with_actionable_error(
     check.close()
 
 
-@pytest.mark.parametrize("workflow_version", ["llm_scene_v3", "llm_scene_v4"])
+@pytest.mark.parametrize("workflow_version", ["llm_scene_v4"])
 def test_stream_completion_export_false_uses_version_aware_lifecycle(
     monkeypatch, tmp_path, workflow_version
 ):
@@ -1572,10 +1721,7 @@ def test_stream_completion_export_false_uses_version_aware_lifecycle(
             pass
 
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", path)
-    if workflow_version == "llm_scene_v4":
-        monkeypatch.setattr(main, "_create_v4_graph", lambda: FakeGraph())
-    else:
-        monkeypatch.setattr(main, "create_graph", lambda: FakeGraph())
+    monkeypatch.setattr(main, "_create_v4_graph", lambda: FakeGraph())
     monkeypatch.setattr(main, "XHSMemoryManager", MemoryManager)
     monkeypatch.setattr(main, "export_completed_publish_package", lambda *_args: False)
     monkeypatch.setattr("sys.argv", ["main.py", "--thread-id", run.thread_id])
@@ -1584,13 +1730,8 @@ def test_stream_completion_export_false_uses_version_aware_lifecycle(
 
     check = RunRegistry(path)
     finished = check.get_by_thread_id(run.thread_id)
-    if workflow_version == "llm_scene_v4":
-        assert finished.execution_state == "INTERRUPTED_RETRYABLE"
-        assert finished.error_summary == main.PUBLISH_EXPORT_RETRYABLE_ERROR
-    else:
-        assert finished.status == "awaiting_review"
-        assert finished.execution_state == "WAITING_HUMAN"
-        assert finished.error_summary is None
+    assert finished.execution_state == "INTERRUPTED_RETRYABLE"
+    assert finished.error_summary == main.PUBLISH_EXPORT_RETRYABLE_ERROR
     check.close()
 
 
@@ -1609,35 +1750,6 @@ def test_legacy_thread_id_backfills_only_real_checkpoints(monkeypatch, tmp_path)
     assert registry.get_by_thread_id("active-legacy").topic_summary == "防晒后底妆卡粉"
     assert registry.get_by_thread_id("terminal-legacy").status == "running"
     assert registry.get_by_thread_id("empty-legacy") is None
-
-
-def test_terminal_legacy_checkpoint_awaits_review_when_safe_export_fails(monkeypatch, tmp_path):
-    main = _load_main(monkeypatch)
-    path = tmp_path / "agent_runs.sqlite"
-    terminal_state = SimpleNamespace(
-        values={
-            "domain_context": {"domain": "beauty"},
-            "publish_package": {"title": "通勤底妆指南"},
-        },
-        next=(),
-    )
-
-    monkeypatch.setattr(main, "RUN_REGISTRY_PATH", path)
-    monkeypatch.setattr(
-        main,
-        "create_graph",
-        lambda: SimpleNamespace(get_state=lambda _config: terminal_state),
-    )
-    monkeypatch.setattr(main, "export_completed_publish_package", lambda *_args: False)
-    monkeypatch.setattr("sys.argv", ["main.py", "--thread-id", "terminal-legacy"])
-
-    main.main()
-
-    registry = RunRegistry(path)
-    assert registry.get_by_thread_id("terminal-legacy").status == "awaiting_review"
-    assert registry.get_by_thread_id("terminal-legacy").workflow_version == "llm_scene_v3"
-    assert registry.get_by_thread_id("terminal-legacy").run_mode == "production"
-    registry.close()
 
 
 def _args(**over):
@@ -1919,74 +2031,12 @@ def test_v4_review_cli_submit_and_verify_use_same_apis_without_graph_or_memory(t
     registry.close()
 
 
-def test_visual_workflow_and_shadow_cli_flags_parse_additively(monkeypatch):
-    main = _load_main(monkeypatch)
-
-    ns = main.parse_cli_args(["--visual-workflow", "llm_scene_v4"])
-    assert ns.visual_workflow == "llm_scene_v4"
-    ns = main.parse_cli_args(["--new"])
-    assert ns.visual_workflow is None and ns.shadow_v4_from is None
-    ns = main.parse_cli_args(["--shadow-v4-from", "3"])
-    assert ns.shadow_v4_from == "3"
-    with pytest.raises(SystemExit):
-        main.parse_cli_args(["--visual-workflow", "llm_scene_v4", "--resume", "1"])
-    with pytest.raises(SystemExit):
-        main.parse_cli_args(["--shadow-v4-from", "3", "--visual-workflow", "llm_scene_v3"])
-    with pytest.raises(SystemExit):
-        main.parse_cli_args(["--visual-workflow", "llm_scene_v9"])
-
-
 def test_v4_human_review_interrupt_requires_local_cli(monkeypatch):
     main = _load_main(monkeypatch)
 
     with pytest.raises(main.V4ReviewRequired) as pending:
         main.collect_interrupt_response({"kind": "v4_human_review", "workspace_index": "review/index.html"})
     assert pending.value.payload["workspace_index"] == "review/index.html"
-
-
-def test_seed_v4_shadow_run_links_and_freezes_source(monkeypatch, tmp_path):
-    main = _load_main(monkeypatch)
-    registry = RunRegistry(tmp_path / "runs.sqlite")
-    registry.create_run("source-thread", workflow_version="llm_scene_v3")
-    source = registry.get_by_thread_id("source-thread")
-
-    captured = {}
-
-    def fake_extract(thread_id):
-        captured["thread"] = thread_id
-        return {"title": "源标题", "content": "正文", "domain": "beauty"}
-
-    monkeypatch.setattr(main, "_extract_v3_assembler_copy", fake_extract)
-    args = main.parse_cli_args(["--shadow-v4-from", str(source.run_id)])
-
-    thread_id, seed, source_run_id = main._seed_v4_shadow_run(registry, args)
-
-    assert captured["thread"] == "source-thread"
-    assert seed["title"] == "源标题"
-    assert source_run_id == str(source.run_id)
-    shadow = registry.get_by_thread_id(thread_id)
-    assert shadow is not None
-    assert shadow.workflow_version == "llm_scene_v4"
-    assert shadow.run_mode == "shadow"
-    assert registry.get_by_thread_id("source-thread").workflow_version == "llm_scene_v3"
-    registry.close()
-
-
-def test_seed_v4_shadow_run_rejects_missing_or_v3_less_sources(monkeypatch, tmp_path):
-    main = _load_main(monkeypatch)
-    registry = RunRegistry(tmp_path / "runs.sqlite")
-    registry.create_run("v4-source", workflow_version="llm_scene_v4")
-
-    monkeypatch.setattr(main, "_extract_v3_assembler_copy", lambda _t: {"title": "t"})
-    with pytest.raises(main.RunRegistryError, match="llm_scene_v3"):
-        main._seed_v4_shadow_run(
-            registry, main.parse_cli_args(["--shadow-v4-from", "v4-source"])
-        )
-    with pytest.raises(main.RunRegistryError, match="找不到"):
-        main._seed_v4_shadow_run(
-            registry, main.parse_cli_args(["--shadow-v4-from", "missing"])
-        )
-    registry.close()
 
 
 def test_export_dispatches_v4_terminal_state_to_v4_exporter(monkeypatch, tmp_path):
