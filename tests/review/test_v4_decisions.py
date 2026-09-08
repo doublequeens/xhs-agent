@@ -14,11 +14,18 @@ import pytest
 from src.review.v4_decisions import (
     HumanReviewDecisionError,
     clear_human_review_route_context_v4,
+    resume_human_review_decision,
     route_after_human_review_v4,
     submit_human_review_intent,
     verify_human_review_decision,
 )
-from src.review.v4_workspace import build_review_workspace
+from src.review.v4_workspace import (
+    ReviewBindingError,
+    build_review_workspace,
+    load_review_workspace,
+    read_review_intent,
+)
+from src.schemas.v4.content import canonical_json_v4
 from src.schemas.v4.critique import (
     AestheticIssueV4,
     CarouselAestheticEvaluationV4,
@@ -501,6 +508,53 @@ def test_visible_copy_verification_binds_exact_resulting_r2_package(tmp_path):
             inputs,
             current_package=unrelated,
         )
+
+
+def test_visible_copy_intent_survives_submit_and_workspace_reload(tmp_path):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+    package = _package(inputs)
+    result = _submit(
+        workspace,
+        inputs,
+        HumanReviewIntentV4(
+            action="VISIBLE_COPY_EDIT",
+            visible_copy_payload=json.dumps({"title": "重启后仍可见的标题"}, ensure_ascii=False),
+        ),
+        current_package=package,
+    )
+
+    restarted = load_review_workspace(inputs.artifact_paths, workspace.reference)
+    persisted_intent = read_review_intent(restarted)
+    resumed = resume_human_review_decision(
+        restarted,
+        inputs,
+        result.reference,
+        current_package=package,
+    )
+
+    assert resumed.decision == result.decision
+    assert (restarted.root / "decision.json").read_bytes() == canonical_json_v4(
+        persisted_intent.model_dump(mode="json")
+    ).encode("utf-8")
+    assert resumed.edited_publish_package["title"] == "重启后仍可见的标题"
+    assert (
+        resumed.decision.visible_copy_result_sha256
+        == result.decision.visible_copy_result_sha256
+    )
+
+
+def test_intake_persistence_failure_precedes_terminal_append(tmp_path, monkeypatch):
+    inputs = _inputs(tmp_path)
+    workspace = build_review_workspace(inputs)
+
+    def fail_persist(*_args, **_kwargs):
+        raise ReviewBindingError("injected intake write failure")
+
+    monkeypatch.setattr("src.review.v4_decisions.write_review_intent", fail_persist)
+    with pytest.raises(HumanReviewDecisionError, match="persisted before terminal append"):
+        _submit(workspace, inputs, HumanReviewIntentV4(action="APPROVE"))
+    assert not (inputs.artifact_paths.revision_root / "human-review-decision.json").exists()
 
 
 def test_route_helper_rejects_forged_or_stale_verified_action_evidence(tmp_path):

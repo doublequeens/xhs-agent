@@ -18,10 +18,16 @@ import main
 import src.graph_v4 as graph_v4_module
 from memory.memory_manager import XHSMemoryManager
 from src.nodes.v4 import content_writer as v4content_writer
+from src.nodes.v4 import critic as v4critic
 from src.checkpoint_serde import checkpoint_serializer
 import src.publishing.v4_artifacts as v4_artifacts_module
 from src.review.v4_workspace import read_review_intent
 from src.run_registry import RunRegistry
+from src.schemas.v4.critique import (
+    AestheticIssueV4,
+    CarouselAestheticEvaluationV4,
+    SetAestheticEvaluationV4,
+)
 from tests.integration.v4_harness import V4Harness, approved_terminal_state
 
 
@@ -80,6 +86,47 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
 
     harness = V4Harness(monkeypatch, tmp_path / "graph", thread_id=thread_id)
     harness._install_stubs(critic_passes=True)
+    current_critique = harness.inputs.visual_critique
+    issue = AestheticIssueV4.create(
+        severity="major",
+        dimension="rhythm",
+        page_ids=(current_critique.pages[0].page_id,),
+        evidence="页面之间的节奏重复，缺少有效变化",
+    )
+    failed_set = SetAestheticEvaluationV4.create(
+        rhythm=60,
+        repetition=90,
+        family_consistency=90,
+        cover_body_consistency=90,
+        issues=(issue,),
+    )
+    failed_critique = CarouselAestheticEvaluationV4.create(
+        render_manifest_sha256=current_critique.render_manifest_sha256,
+        render_qa_result_sha256=current_critique.render_qa_result_sha256,
+        page_brief_set_sha256=current_critique.page_brief_set_sha256,
+        semantic_content_model_sha256=current_critique.semantic_content_model_sha256,
+        authoring_model_identity=current_critique.authoring_model_identity,
+        evaluator_model_identity=current_critique.evaluator_model_identity,
+        pages=current_critique.pages,
+        set_evaluation=failed_set,
+    )
+
+    def failed_critic(_state, **_kwargs):
+        return {
+            "visual_critique_v4": failed_critique,
+            "visual_critique": failed_critique,
+            "normalized_failures_v4": (),
+            "route": "human_review",
+            "visual_route": "human_review",
+            "critic_route": "human_review",
+        }
+
+    monkeypatch.setattr(v4critic, "aesthetic_critic_node", failed_critic)
+    # The v4 production graph normally sends a failed Q4 back through its
+    # typed revision budget before Human Review.  This clean-room harness
+    # supplies the deterministic terminal-attention seam so the real review
+    # and Final Guard boundaries can exercise AESTHETIC_OVERRIDE offline.
+    monkeypatch.setattr(v4critic, "route_after_aesthetic_critic", lambda _state: "human_review")
     seed = approved_terminal_state(tmp_path / "seed")
     initial_state = harness.initial_state("production")
     initial_state.update(
@@ -149,7 +196,13 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
 
         intent_path = tmp_path / "review-intent.json"
         intent_path.write_text(
-            json.dumps({"action": "APPROVE"}),
+            json.dumps(
+                {
+                    "action": "AESTHETIC_OVERRIDE",
+                    "rationale": "明确接受当前审美问题并继续发布。",
+                },
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
         submit_out: list[str] = []
@@ -185,10 +238,12 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
         assert verified.run_id == thread_id
         verified_summary = json.loads(verified_out[0])
         assert verified_summary["workflow_version"] == "llm_scene_v4"
-        assert verified_summary["action"] == "APPROVE"
+        assert verified_summary["action"] == "AESTHETIC_OVERRIDE"
         assert verified_summary["decision_canonical_sha256"] == verified.canonical_sha256
-        assert read_review_intent(workspace).action == "APPROVE"
+        assert read_review_intent(workspace).action == "AESTHETIC_OVERRIDE"
         assert submitted.reference.decision_id == verified.decision_id
+        decision_record = workspace.artifact_paths.revision_root / "human-review-decision.json"
+        decision_record_bytes = decision_record.read_bytes()
 
         # Resume through the production CLI lifecycle.  The graph, checkpoint
         # serializer, Human Review node, Final Guard, writer, exporter and run
@@ -223,6 +278,7 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
         assert completed_state.values["final_policy_attestation_v4"].passed is True
         assert completed_state.values["current_node"] == "CONTENT_WRITER"
         assert completed_state.values["data_writed"] is True
+        assert decision_record.read_bytes() == decision_record_bytes
 
         attestation_paths = list((tmp_path / "publish").rglob("publish-attestation.json"))
         assert len(attestation_paths) == 1

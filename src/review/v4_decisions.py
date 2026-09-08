@@ -47,6 +47,7 @@ from src.review.v4_workspace import (
     _rendered_assets,
     validate_review_workspace_inputs,
     verify_review_workspace,
+    write_review_intent,
 )
 from src.visual_design.v4.revisions import route_revision
 from src.visual_runtime.artifact_identity import (
@@ -1199,6 +1200,16 @@ def submit_human_review_intent(
             raise HumanReviewDecisionError(
                 "asset rejection names an unused or unrendered asset"
             )
+    try:
+        persisted_intent = write_review_intent(workspace, parsed_intent)
+    except ReviewBindingError as error:
+        raise HumanReviewDecisionError(
+            "validated review intent could not be persisted before terminal append"
+        ) from error
+    if persisted_intent != parsed_intent:
+        raise HumanReviewDecisionError(
+            "persisted review intent differs from the validated submission"
+        )
     decision, edited_package, _ = _decision_from_intent(
         parsed_intent,
         inputs,
