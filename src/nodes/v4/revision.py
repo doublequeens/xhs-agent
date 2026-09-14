@@ -137,18 +137,36 @@ def _failures_from_result(result: object) -> tuple[NormalizedFailureV4, ...]:
 
 
 def _result_from_state(state: Mapping[str, Any]) -> object:
-    values = tuple(value for value in (
-        _first_value(state, "render_qa_result_v4", "render_qa_result"),
-        _first_value(state, "design_plan_qa_result_v4", "design_plan_qa_result"),
-        _first_value(state, "authoring_qa_result"), _first_value(state, "semantic_qa_result"),
-    ) if value is not None)
-    if len(values) != 1:
+    """Select the one FAILED hard-gate result from current state.
+
+    Upstream layers legitimately retain their PASSED results while a later
+    gate fails (visual_authoring keeps the passed Q0 it revalidated, and its
+    revision re-entry requires that result). Retained passed results are
+    therefore ignored here; exactly one failed result must remain.
+    """
+
+    candidates = tuple(
+        (value, channel)
+        for channel, value in (
+            ("render_qa_result", _first_value(state, "render_qa_result_v4", "render_qa_result")),
+            ("design_plan_qa_result", _first_value(state, "design_plan_qa_result_v4", "design_plan_qa_result")),
+            ("authoring_qa_result", _first_value(state, "authoring_qa_result")),
+            ("semantic_qa_result", _first_value(state, "semantic_qa_result")),
+        )
+        if value is not None
+    )
+    failed = tuple(value for value, _channel in candidates if not getattr(value, "passed", True))
+    if len(failed) != 1:
+        if not failed and len(candidates) == 1 and getattr(candidates[0][0], "passed", False):
+            # A single PASSED result cannot request revision either; report it
+            # through the same exact-contract check as before.
+            return candidates[0][0]
         raise ValueError("v4 revision node requires exactly one failed Q0-Q3 state result")
-    return values[0]
+    return failed[0]
 
 
 def _normalized_failures_from_state(state: Mapping[str, Any]) -> tuple[NormalizedFailureV4, ...]:
-    if "normalized_failures_v4" not in state:
+    if state.get("normalized_failures_v4") is None:
         return _failures_from_result(_result_from_state(state))
     values = state["normalized_failures_v4"]
     if type(values) is not tuple or not values or any(type(item) is not NormalizedFailureV4 for item in values):
@@ -240,12 +258,14 @@ def revision_node(
     candidate_id = state.get("candidate_id")
     if type(candidate_id) is not str:
         raise ValueError("v4 revision node requires a candidate_id")
-    raw_history = state.get("revision_history_v4", ())
+    raw_history = state.get("revision_history_v4") or ()
     if type(raw_history) is not tuple or any(type(event) is not RevisionEventV4 for event in raw_history):
         raise ValueError("v4 revision history must contain exact revision events")
     history = tuple(raw_history)
     inferred_prior = history[-1].revision_id if history else None
-    prior = state.get("prior_revision_id", inferred_prior)
+    prior = state.get("prior_revision_id")
+    if prior is None:
+        prior = inferred_prior
     if prior != inferred_prior:
         raise ValueError("v4 revision prior identity does not match durable history")
     failures = _select_upstream_failures(_normalized_failures_from_state(state))

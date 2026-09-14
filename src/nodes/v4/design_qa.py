@@ -34,8 +34,11 @@ class DesignPlanQAInvariantError(ValueError):
 
 def _coerce(model_type, value: Any, name: str):
     try:
-        raw = value.model_dump(mode="python") if isinstance(value, model_type) else value
-        checked = model_type.model_validate(raw)
+        # Checkpoint rebuilds leave nested tuples as lists; strict contracts
+        # only accept them through the JSON seam.
+        from src.schemas.v4.content import validate_persisted_contract
+
+        checked = validate_persisted_contract(value, model_type)
         if hasattr(checked, "validate_integrity"):
             checked.validate_integrity()
         return checked
@@ -266,8 +269,8 @@ def design_qa_node(state: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(state, Mapping):
         raise TypeError("v4 design QA node requires a state mapping")
     required = (
-        "semantic_qa",
-        "authoring_qa",
+        "semantic_qa_result",
+        "authoring_qa_result",
         "carousel_design_plan",
         "content_atom_set",
         "content_lock",
@@ -276,12 +279,24 @@ def design_qa_node(state: Mapping[str, Any]) -> dict[str, Any]:
         "visual_direction_plan",
         "asset_manifest",
     )
-    missing = tuple(key for key in required if key not in state)
+    # Producing nodes persist the QA results under the ``*_result`` channel
+    # spelling; accept both spellings so checkpoint-resumed states and fresh
+    # in-memory states read identically.
+    missing = tuple(
+        key
+        for key in required
+        if state.get(key, state.get(key.removesuffix("_result"))) is None
+    )
     if missing:
         raise DesignPlanQAInvariantError(
             f"v4 design QA node is missing canonical state keys: {', '.join(missing)}"
         )
-    result = aggregate_design_qa(**{key: state[key] for key in required})
+    result = aggregate_design_qa(
+        **{
+            key.removesuffix("_result"): state.get(key, state.get(key.removesuffix("_result")))
+            for key in required
+        }
+    )
     return {
         "design_plan_qa_result_v4": result,
         "current_node": "V4_DESIGN_PLAN_QA",

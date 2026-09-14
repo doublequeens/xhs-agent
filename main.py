@@ -1400,7 +1400,12 @@ def main():
             thread_id=thread_id,
             review_input_state=review_input_state,
         )
-        if exported:
+        if exported is None:
+            # The run is WAITING_HUMAN for the local review CLI; the registry
+            # already carries the awaiting_review status — do not misreport
+            # it as a publish export failure (run 47 restart).
+            pass
+        elif exported:
             _update_run_lifecycle(
                 registry,
                 thread_id,
