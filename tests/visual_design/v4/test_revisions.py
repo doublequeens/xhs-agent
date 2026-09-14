@@ -186,7 +186,7 @@ def test_history_with_forged_operation_does_not_consume_budget() -> None:
         ("V4_SEMANTIC_QA", "VISIBLE_TEXT_MUTATED", "REBUILD_SEMANTIC"),
         ("V4_AUTHORING_QA", "PAGE_BRIEF_DUTY_EMPTY", "REPAGINATE"),
         ("V4_AUTHORING_QA", "ASSET_DIRECTIVE_MISMATCH", "REBIND_ASSET"),
-        ("V4_AUTHORING_QA", "COMPOSITION_REPEATED", "CHANGE_GRAMMAR"),
+        ("V4_AUTHORING_QA", "COMPOSITION_REPEATED", "REPAGINATE"),
         ("V4_RENDER_QA", "RENDER_FONT", "RERENDER"),
         ("V4_VISUAL_CRITIC", "AESTHETIC_REVIEW_FAILED", "REVIEW_AESTHETIC"),
     ],
@@ -245,7 +245,7 @@ def test_second_identical_nonlayout_failure_never_repeats_operation(node: str, c
         (_failure(code="VISIBLE_TEXT_MUTATED"), ("semantic_content_model", "semantic_qa_result", "page_brief_set", "visual_direction_plan", "authoring_qa_result", "asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
         (_failure(code="PAGE_BRIEF_DUTY_EMPTY"), ("page_brief_set", "visual_direction_plan", "authoring_qa_result", "asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
         (_failure(code="ASSET_DIRECTIVE_MISMATCH"), ("asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
-        (_failure(code="COMPOSITION_REPEATED"), ("carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
+        (_failure(code="COMPOSITION_REPEATED"), ("page_brief_set", "visual_direction_plan", "authoring_qa_result", "asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
         (_failure(code="RENDER_OVERFLOW"), ("carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
         (_failure(code="RENDER_FONT"), ("render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
         (_failure(code="AESTHETIC_REVIEW_FAILED"), ("visual_critique", "human_review", "final_policy_attestation")),
@@ -253,12 +253,7 @@ def test_second_identical_nonlayout_failure_never_repeats_operation(node: str, c
 )
 def test_layer_aware_invalidation_matrix(failure: NormalizedFailureV4, contracts: tuple[str, ...]) -> None:
     """Would fail if a repair invalidated too little or used one generic downstream set."""
-    context = {}
-    if failure.failure_code == "COMPOSITION_REPEATED":
-        page_set, plan = _approved_layout_context()
-        failure = _failure(page_id="page-1", code="COMPOSITION_REPEATED")
-        context = {"page_brief_set": page_set, "carousel_design_plan": plan}
-    request = route_revision(failure, history=(), candidate_id="candidate-a", prior_revision_id=None, **context)
+    request = route_revision(failure, history=(), candidate_id="candidate-a", prior_revision_id=None)
 
     assert request.invalidation.downstream_contracts == contracts
     assert request.invalidation.rebuild_page_ids == (failure.page_id,)
@@ -375,15 +370,23 @@ def test_resume_rejects_grammar_event_missing_durable_witness() -> None:
 
 
 def test_composition_grammar_change_requires_same_approved_context() -> None:
-    """Would fail if the first composition grammar repair bypassed Page Brief approval."""
-    failure = _failure(page_id="page-1", code="COMPOSITION_REPEATED")
+    """Would fail if a grammar repair bypassed Page Brief approval.
+
+    Q1-reported composition codes now repaginate (run 25/37: no design plan
+    exists at the authoring boundary), so the CHANGE_GRAMMAR ladder is
+    exercised through the LAYOUT layer's second identical failure."""
     page_set, plan = _approved_layout_context()
+    failure = _failure(page_id="page-1", code="RENDER_OVERFLOW")
 
-    with pytest.raises(VisualExecutionInterrupted):
-        route_revision(failure, history=(), candidate_id="candidate-a", prior_revision_id=None)
-
-    request = route_revision(
+    first = route_revision(
         failure, history=(), candidate_id="candidate-a", prior_revision_id=None,
         page_brief_set=page_set, carousel_design_plan=plan,
     )
+    assert first.permitted_operations == ("REFLOW",)
+    event = append_revision_event(first, failure, candidate_id="candidate-a", revision_id="revision-1")
+    request = route_revision(
+        failure, history=(event,), candidate_id="candidate-a", prior_revision_id="revision-1",
+        page_brief_set=page_set, carousel_design_plan=plan,
+    )
+    assert request.permitted_operations == ("CHANGE_GRAMMAR",)
     assert request.approved_grammar_alternatives[0].grammar_id == "comparison_grid"

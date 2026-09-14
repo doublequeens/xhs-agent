@@ -137,7 +137,12 @@ def solve_editorial_hero(context: CompilerContextV4) -> tuple[SceneElement, ...]
                 )
             )
     if support_refs:
-        support_content_bottom = asset_start - 24.0 if context.program.asset_placements else float(CANVAS_HEIGHT_V4 - SAFE_MARGIN_V4)
+        # Keep the text lane bottom aligned with the registered support
+        # region height (``asset_start - support_top - 24``) in BOTH asset
+        # branches; without the gap the last text box overshoots the bound
+        # region by the 24px lane gap (run 47 restart: "element box exceeds
+        # bound region" on an asset-less hero page).
+        support_content_bottom = asset_start - 24.0
         support_content_height = support_content_bottom - support_top
         slot = support_content_height / len(support_refs)
         if slot < 72.0:

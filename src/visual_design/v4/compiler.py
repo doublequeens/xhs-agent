@@ -329,6 +329,19 @@ class CompilerContextV4:
             return "display"
         if role in {"note", "caption"}:
             return "caption"
+        # Q2's heading-hierarchy metric requires one measurable heading per
+        # page. Content pages whose fragments are all body-class semantic
+        # roles (run 47 restart: all-paragraph pages) promote their FIRST
+        # placement to display typography — a visual anchor decision only;
+        # the semantic contract and its Q0 hash stay untouched.
+        placements = self.program.fragment_placements
+        if placements and ref == placements[0].fragment_ref and not any(
+            self.fragments[item.fragment_ref].semantic_role
+            in {"title", "cover", "heading"}
+            for item in placements
+            if item.fragment_ref in self.fragments
+        ):
+            return "display"
         return "body"
 
     def _next_id(self, kind: str, ref: str | None = None) -> str:
@@ -437,6 +450,7 @@ class CompilerContextV4:
         width: float,
         max_height: float,
         region_id: str,
+        ladder: tuple[int, ...] | None = None,
     ) -> tuple[int, TextMeasurementV4]:
         role = self.role_for_fragment(ref)
         if not _finite(width) or not _finite(max_height) or width <= 0 or max_height <= 0:
@@ -447,7 +461,7 @@ class CompilerContextV4:
                 ref=ref,
                 evidence="invalid text region geometry",
             )
-        for size in self._font_ladder(role):
+        for size in (ladder if ladder is not None else self._font_ladder(role)):
             try:
                 measurement = measure_text_v4(
                     self.fragment_text(ref),
@@ -467,8 +481,36 @@ class CompilerContextV4:
                         evidence="unbreakable grapheme exceeds text region",
                     ) from None
                 raise
-            if measurement.height_px <= max_height:
+            # An orphan-free fit is part of the acceptance: a WRAPPED last
+            # line with a single grapheme is an automatic Q2 orphan_line
+            # failure, so the ladder keeps descending until the text either
+            # fits one line or wraps without single-grapheme tails (run 47
+            # restart: the 880px line cap wrapped headings into [11,1]).
+            # Explicit author newlines are content, not layout orphans, and
+            # stay accepted at the natural size.
+            grapheme_lines = measurement.line_grapheme_counts
+            has_single_grapheme_line = len(grapheme_lines) > 1 and any(
+                count <= 1 for count in grapheme_lines
+            )
+            wrap_orphan = (
+                has_single_grapheme_line and bool(measurement.inserted_break_offsets)
+            )
+            # Q2's line-length metric carries a source-derived lower bound
+            # of graphemes-per-line × font size; CJK ink width runs narrower
+            # than the nominal size, so a line can measure inside the lane
+            # while its bound exceeds it (run 47 restart: 16 × 64 = 1024).
+            # Keep descending until that bound also fits the lane.
+            longest_line_bound = max(grapheme_lines) * size
+            bound_fits = longest_line_bound <= self.MAX_TEXT_LANE_WIDTH_V4
+            if (
+                measurement.height_px <= max_height
+                and not wrap_orphan
+                and bound_fits
+            ):
+                if role == "display":
+                    self._chosen_display_size = size
                 return size, measurement
+        effective_ladder = ladder if ladder is not None else self._font_ladder(role)
         if not self._font_ladder(role):
             raise LayoutCompilationError(
                 "TYPOGRAPHY_CONSTRAINT_CONFLICT",
@@ -485,6 +527,11 @@ class CompilerContextV4:
             evidence="text cannot fit above the minimum font floor",
         )
 
+    # Q2's typed line-length policy caps readable line width at 900px; text
+    # lanes measure against the ink width, so wrapping the box at 880px keeps
+    # every rendered line inside the threshold with a small safety gap.
+    MAX_TEXT_LANE_WIDTH_V4 = 880.0
+
     def text_element(
         self,
         ref: str,
@@ -497,11 +544,31 @@ class CompilerContextV4:
         align: str = "left",
     ) -> TextElement:
         role = self.role_for_fragment(ref)
+        ladder = self._font_ladder(role)
+        if role in {"body", "caption"}:
+            # Q2 requires the largest heading to exceed the smallest body by
+            # heading_body_hierarchy_min (1.1); body sizes stay capped
+            # relative to the display size already chosen on this page so a
+            # lane/height-squeezed display cannot end up smaller than its
+            # body text (run 47 restart: hierarchy 0.8 with display 40 vs
+            # body 56).
+            display_size = getattr(self, "_chosen_display_size", None)
+            if display_size:
+                ladder = tuple(
+                    size for size in ladder if size <= display_size / 1.1
+                )
+        if width > self.MAX_TEXT_LANE_WIDTH_V4:
+            # Keep the lane centered on its region axis: Q2's
+            # alignment-axis metric measures element centers against their
+            # region's axis, so an uncentered narrower lane would drift left.
+            x = x + (width - self.MAX_TEXT_LANE_WIDTH_V4) / 2.0
+            width = self.MAX_TEXT_LANE_WIDTH_V4
         size, measurement = self.fit_text(
             ref,
             width=width,
             max_height=height,
             region_id=region_id,
+            ladder=ladder,
         )
         element_id = self._next_id("text", ref)
         box = self._safe_box(
@@ -834,8 +901,15 @@ def _validate_boundary(
     program_directive_ids = tuple(item.directive_id for item in checked_program.asset_placements)
     if len(set(directive_ids)) != len(directive_ids):
         raise ValueError("page brief asset directives must be unique")
-    if program_directive_ids != directive_ids:
-        raise ValueError("layout program assets do not exactly match page brief directives")
+    # Placements are restricted to directives the asset resolver approved;
+    # optional search assets may legitimately stay unresolved when no
+    # provider is configured (run 47 restart). The program therefore carries
+    # a subset, never a superset, and every placement still requires its
+    # exact directive and manifest item below.
+    if set(program_directive_ids) - set(directive_ids) or len(
+        set(program_directive_ids)
+    ) != len(program_directive_ids):
+        raise ValueError("layout program assets must be unique page brief directives")
     fragments = {fragment.fragment_id: fragment for fragment in inputs.semantic_content_model.fragments}
     if len(fragments) != len(inputs.semantic_content_model.fragments):
         raise ValueError("semantic model fragment IDs must be unique")
@@ -1120,11 +1194,26 @@ def compile_layout(
     }
     if asset_refs != expected_assets:
         raise ValueError("compiled scene asset references do not match approved placements")
-    occupied = sum(
-        element.box.width * element.box.height
-        for element in elements
-        if hasattr(element, "box")
-    )
+    # Whitespace measures VISIBLE emptiness, so text elements contribute
+    # their measured ink box (line height × measured width), not the
+    # region-filling placeholder slot. Slot boxes are layout reservations;
+    # counting them as occupied made every grammar's whitespace a fixed
+    # region-coverage constant regardless of content (run 47 restart:
+    # comparison pages could never satisfy any family envelope). Images
+    # keep their full box — an image fills its frame.
+    occupied = 0.0
+    for element in elements:
+        if not hasattr(element, "box"):
+            continue
+        measurement = context.text_measurement_evidence.get(getattr(element, "content_ref", None))
+        if measurement is not None:
+            measured_width = max(
+                measurement.ink_width_px or measurement.max_width_px or measurement.width_px,
+                1.0,
+            )
+            occupied += min(element.box.width, measured_width) * measurement.height_px
+        else:
+            occupied += element.box.width * element.box.height
     inner_area = float(
         (CANVAS_WIDTH_V4 - 2 * SAFE_MARGIN_V4)
         * (CANVAS_HEIGHT_V4 - 2 * SAFE_MARGIN_V4)

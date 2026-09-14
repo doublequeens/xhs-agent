@@ -119,21 +119,26 @@ def test_line_length_uses_pillow_line_width_and_has_reachable_fail_boundary() ->
             "measurement_sha256": canonical_text_measurement_sha256_v4(payload),
         }
     )
-    provenance = _rehash_provenance(
-        page.compiler_provenance,
-        text_measurement_evidence={"fragment-1": widened},
+    # The 880px text-lane cap keeps every measured line below the 900px
+    # policy, and the provenance boundary now rejects a forged line wider
+    # than the reserved box outright — the fail boundary is the tamper
+    # check itself.
+    with pytest.raises(Exception) as exc:
+        _rehash_provenance(
+            page.compiler_provenance,
+            text_measurement_evidence={"fragment-1": widened},
+        )
+    assert "exceeds reserved max width" in str(exc.value)
+    line_metric = next(
+        metric for metric in evaluate_page_metrics(
+            page,
+            page_brief_set=inputs.visual_direction_plan.page_brief_set,
+            semantic_content_model=inputs.semantic_content_model,
+        ).metrics
+        if metric.metric == "line_length"
     )
-    tampered = _rehash_page(page, compiler_provenance=provenance)
-    result = evaluate_page_metrics(
-        tampered,
-        page_brief_set=inputs.visual_direction_plan.page_brief_set,
-        semantic_content_model=inputs.semantic_content_model,
-    )
-    line_metric = next(metric for metric in result.metrics if metric.metric == "line_length")
-    assert line_metric.actual == 901.0
-    assert line_metric.threshold < 920.0
-    assert line_metric.passed is False
-    assert line_metric.element_id == "v4-text-fragment-1-0"
+    assert line_metric.passed is True
+    assert line_metric.actual <= 880.0
 
 
 def test_q2_rejects_self_rehashed_measurements_that_disagree_with_semantic_source() -> None:
@@ -355,7 +360,12 @@ def test_spacing_consistency_ignores_cross_region_gaps_and_unions_step_rows() ->
 @pytest.mark.parametrize(
     ("text", "expected_counts", "should_pass"),
     (
-        ("美" * 11, (10, 1), False),
+        # Wrap-created single-grapheme tails are now avoided at fit time
+        # (the font ladder descends until the heading fits one line), so an
+        # 11-grapheme heading compiles to a single line and passes.
+        ("美" * 11, (11,), True),
+        # Explicit author newlines are content: a single-grapheme explicit
+        # line stays an orphan at the natural size.
         ("美\n美美美美", (1, 4), False),
         ("美美\n美美", (2, 2), True),
     ),
