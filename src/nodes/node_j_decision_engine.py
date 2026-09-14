@@ -310,6 +310,62 @@ def _merge_blocked_r2_tasks(r1_input, blocked_tasks):
     return merged_r1_input
 
 
+def _enforce_r1_round_ceiling(decision_output_json, decision_input):
+    """Break an exhausted R1 revision loop by routing it into the R2 gate.
+
+    Run 23 (2026-09-08) looped ``r1_reflector -> decision_engine`` for 44
+    rounds: R1 kept inventing follow-up tasks and the routing layer never
+    bounded the loop.  When the decision wants another R1 round but the
+    current R1 output's ``revision_meta.round`` has reached the ceiling, the
+    deterministic guard reroutes to the mandatory R2 compliance review with
+    an r2_input snapshot built from the current R1 output.  Nothing is
+    force-passed: R2 remains the hard editorial gate.
+    """
+
+    if not isinstance(decision_output_json, dict):
+        return decision_output_json
+    if _get_value(decision_output_json, "next_node") != "R1_REFLECTOR":
+        return decision_output_json
+    revision_meta = _get_value(decision_input, "revision_meta")
+    round_number = _get_value(revision_meta, "round")
+    if type(round_number) is not int or round_number < 3:
+        return decision_output_json
+
+    decision_output_json["next_node"] = "R2_COMPLIANCE"
+    decision_output_json["normalized_input"] = {
+        "r2_input": {
+            "content_snapshot": {
+                "draft_id": _get_value(decision_input, "draft_id"),
+                "revised_title": _get_value(decision_input, "revised_title"),
+                "revised_md": _get_value(decision_input, "revised_md"),
+                "topic_id": _get_value(decision_input, "topic_id"),
+                "topic": _get_value(decision_input, "topic"),
+                "angle_id": _get_value(decision_input, "angle_id"),
+                "angle": _get_value(decision_input, "angle"),
+                "target_group": _get_value(decision_input, "target_group"),
+                "core_pain": _get_value(decision_input, "core_pain"),
+                "best_cover_copy": _get_value(decision_input, "best_cover_copy"),
+                "storyboard_visible_text": _storyboard_visible_text_as_dicts(
+                    _get_value(decision_input, "storyboard_visible_text", []) or []
+                ),
+            },
+            "revision_meta": {
+                "revision_id": _get_value(revision_meta, "revision_id"),
+                "round": round_number,
+                "diff_summary": list(_get_value(revision_meta, "diff_summary", []) or []),
+                "next_actions": list(_get_value(revision_meta, "next_actions", []) or []),
+            },
+            "decision_trace": {
+                "source_node": "R1_REFLECTOR",
+                "why_this_route": [
+                    "Deterministic R1 round ceiling reached; route the exhausted revision loop into the mandatory R2 compliance gate."
+                ],
+            },
+        }
+    }
+    return decision_output_json
+
+
 def _enforce_blocked_r2_decision(decision_output_json, decision_input):
     compliance_audit = _get_value(decision_input, "compliance_audit")
     if not _get_value(compliance_audit, "block_publish", False):
@@ -441,6 +497,10 @@ def decision_engine_node(state: AgentState) -> AgentState:
             decision_output_json = _enforce_blocked_r2_decision(decision_output_json, decision_input)
         elif source == "R1_REFLECTOR":
             decision_output_json = _propagate_storyboard_visible_text(
+                decision_output_json,
+                decision_input,
+            )
+            decision_output_json = _enforce_r1_round_ceiling(
                 decision_output_json,
                 decision_input,
             )

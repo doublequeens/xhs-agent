@@ -194,3 +194,48 @@ def test_revision_node_rejects_self_consistent_unrelated_retained_q0_or_q1(
     }
     with pytest.raises(ValueError, match="fresh passed Q0-Q3"):
         revision_node(state)
+
+
+def test_revision_node_routes_failed_q1_with_retained_passed_q0() -> None:
+    """Run 33 (2026-09-11): Q1 failed after Q0 passed, and the revision node
+    raised ``requires exactly one failed Q0-Q3 state result`` because the
+    retained passed Q0 result was counted as a competing failure source.
+    visual_authoring deliberately keeps the passed Q0 (its re-entry needs it),
+    so a downstream failure must be selected from the FAILED results only."""
+
+    from tests.nodes.v4.test_authoring import RecordingGateway, _draft, _state
+    from src.nodes.v4.authoring import visual_authoring_node
+    from src.schemas.v4.direction import PageBriefDraftV4, PageBriefSetDraftV4, VisualAuthoringDraftV4
+
+    draft = _draft()
+    pages = list(draft.page_brief_set.pages)
+    for index in range(1, 5):
+        raw = pages[index].model_dump(mode="python")
+        raw["fragment_refs"] = ()
+        raw["visual_priority"] = ()
+        raw["preferred_compositions"] = ()
+        pages[index] = PageBriefDraftV4(**raw)
+    invalid = VisualAuthoringDraftV4(
+        narrative=draft.narrative,
+        page_brief_set=PageBriefSetDraftV4(pages=tuple(pages)),
+    )
+    authoring_state = visual_authoring_node(
+        _state(),
+        gateway=RecordingGateway(invalid, []),
+    )
+    assert authoring_state["authoring_qa_result"].passed is False
+    assert authoring_state["semantic_qa_result"].passed is True
+
+    result = revision_node(
+        {
+            **authoring_state,
+            "run_id": "run-1",
+            "candidate_id": "candidate-1",
+            "revision_history_v4": (),
+        }
+    )
+
+    request = result["revision_request_v4"]
+    assert request.target_layer == "AUTHORING"
+    assert request.permitted_operations == ("REPAGINATE",)
+    assert result["revision_route"] == "authoring_reviser"

@@ -44,11 +44,14 @@ def _blocked_result() -> dict[str, Any]:
 
 
 def _coerce_plan(value: Any) -> VisualDirectionPlanV4:
-    raw = value.model_dump(mode="python") if isinstance(value, VisualDirectionPlanV4) else value
-    if not isinstance(raw, Mapping):
+    if not isinstance(value, (VisualDirectionPlanV4, Mapping)):
         raise ValueError("v4 asset resolver requires persisted visual_direction_plan")
     try:
-        return VisualDirectionPlanV4.model_validate(raw)
+        # Checkpoint rebuilds leave nested tuples as lists; strict direction
+        # contracts only accept them through the JSON seam.
+        from src.schemas.v4.content import validate_persisted_contract
+
+        return validate_persisted_contract(value, VisualDirectionPlanV4)
     except Exception as error:
         raise ValueError("v4 asset resolver visual_direction_plan is invalid") from error
 

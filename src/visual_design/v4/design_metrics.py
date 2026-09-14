@@ -419,6 +419,25 @@ def _intersects(left: _Box, right: _Box) -> bool:
     )
 
 
+def _measured_box(element: TextElement, page: CompiledPageV4) -> _Box:
+    """Ink box for text elements: measured line width and total text height.
+
+    Placeholder slots reserve region space but do not render ink; counting
+    them as occupied made whitespace a fixed region-coverage constant
+    (run 47 restart). Mirrors the compiler's occupied-area semantics.
+    """
+
+    evidence = page.compiler_provenance.text_measurement_evidence.get(element.content_ref)
+    x, y, width, height = _box(element)
+    if evidence is None:
+        return (x, y, width, height)
+    measured_width = max(
+        evidence.ink_width_px or evidence.max_width_px or evidence.width_px,
+        1.0,
+    )
+    return (x, y, min(width, measured_width), evidence.height_px)
+
+
 def _union_area(boxes: Sequence[_Box]) -> float:
     """Exact deterministic rectangle union area using x-slab clipping."""
 
@@ -654,6 +673,13 @@ def _make_metric_set(
 ) -> tuple[DesignMetricEvidenceV4, ...]:
     elements = tuple(page.scene.elements)
     boxes = tuple(_box(element) for element in elements)
+    # Whitespace measures visible emptiness, so text elements contribute
+    # their measured ink box; the placeholder boxes stay authoritative for
+    # the layout-intent metrics (visual center, emphasis, block ratios).
+    whitespace_boxes = tuple(
+        _measured_box(element, page) if isinstance(element, TextElement) else _box(element)
+        for element in elements
+    )
     region_boxes = _region_boxes(page)
     source_line_metrics = _source_line_metrics_by_ref(page, semantic_content_model)
 
@@ -742,7 +768,7 @@ def _make_metric_set(
         key=lambda item: (item[0], item[1].element_id),
     )
 
-    whitespace = 1.0 - _union_area(boxes) / INNER_AREA_V4
+    whitespace = 1.0 - _union_area(whitespace_boxes) / INNER_AREA_V4
     text_block_element, text_block_box = max(
         ((element, box) for element, box in zip(elements, boxes) if isinstance(element, TextElement)),
         key=lambda item: (item[1][2] * item[1][3], item[0].element_id),
@@ -771,6 +797,9 @@ def _make_metric_set(
     alignment_deviation = 0.0
     alignment_region = None
     for axis in page.layout_program.alignment_axes:
+        # Alignment measures visible ink, not placeholder reservations;
+        # slot-filling boxes made stacked regions of very different content
+        # mass look misaligned by construction (run 47 restart: 267 vs 260).
         occupied_by_region: dict[str, list[_Box]] = {
             region_id: [
                 box

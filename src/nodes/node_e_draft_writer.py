@@ -10,6 +10,7 @@ from src.nodes.narrative_plan import (
     find_narrative_plan,
     require_same_narrative_plan,
 )
+from src.schemas.narrative import NarrativePlan
 
 
 _DRAFT_WRITER_MAX_RETRIES = 3
@@ -58,6 +59,29 @@ def draft_writer_node(state: AgentState) -> AgentState:
         draft_json = llm.execute(messages)
         try:
             draft_results = [DraftItem(**draft) for draft in draft_json]
+            # The narrative-plan equality check belongs inside the repair
+            # loop: a provider that restates the selected plan with drift
+            # gets bounded self-correction instead of aborting the run
+            # (run 35 interruption).
+            for draft in draft_results:
+                expected_plan = find_narrative_plan(
+                    outline_results,
+                    topic_id=draft.topic_id,
+                    angle_id=draft.angle_id,
+                    stage="draft_writer",
+                )
+                try:
+                    require_same_narrative_plan(
+                        draft.narrative_plan,
+                        expected_plan,
+                        stage="draft_writer",
+                    )
+                except ValueError:
+                    raise ValueError(
+                        "每个 draft 的 narrative_plan 必须与选中的计划逐字相等。"
+                        "选中的 narrative_plan JSON 如下，请原样嵌入：\n"
+                        + NarrativePlan.model_validate(expected_plan).model_dump_json()
+                    ) from None
             break
         except Exception as error:
             last_error = error
@@ -90,16 +114,4 @@ def draft_writer_node(state: AgentState) -> AgentState:
             f"draft writer produced no drafts: {last_error}"
         )
 
-    for draft in draft_results:
-        expected_plan = find_narrative_plan(
-            outline_results,
-            topic_id=draft.topic_id,
-            angle_id=draft.angle_id,
-            stage="draft_writer",
-        )
-        require_same_narrative_plan(
-            draft.narrative_plan,
-            expected_plan,
-            stage="draft_writer",
-        )
     return {"drafts": draft_results}

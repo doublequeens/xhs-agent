@@ -35,8 +35,17 @@ _INVALIDATION = {
 }
 
 
+_AUTHORING_QA_NODE = "V4_AUTHORING_QA"
+
+
 def layer_for_failure_code(code: str, *, node: str | None = None) -> str:
-    if code == "HASH_BINDING_MISMATCH" and node == "V4_AUTHORING_QA":
+    if code == "HASH_BINDING_MISMATCH" and node == _AUTHORING_QA_NODE:
+        return "AUTHORING"
+    if code in _COMPOSITION_CODES and node == _AUTHORING_QA_NODE:
+        # Q1 reports composition-level findings while still at the
+        # visual_authoring boundary, where no carousel_design_plan exists yet;
+        # CHANGE_GRAMMAR can never run there (run 25).  The repairable unit at
+        # this boundary is the page-brief pagination itself.
         return "AUTHORING"
     for layer, codes in (("SEMANTIC", _SEMANTIC_CODES), ("AUTHORING", _AUTHORING_CODES), ("ASSET", _ASSET_CODES), ("COMPOSITION", _COMPOSITION_CODES), ("LAYOUT", _LAYOUT_CODES), ("RENDER", _RENDER_CODES), ("AESTHETIC", _AESTHETIC_CODES)):
         if code in codes:

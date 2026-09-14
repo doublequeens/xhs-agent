@@ -19,7 +19,7 @@ from src.visual_design.v4.authoring_qa import (
 )
 
 
-def semantic_model(*, with_group: bool = False) -> SemanticContentModelV4:
+def semantic_model(*, with_group: bool = False, fragment_roles: tuple[str, ...] | None = None) -> SemanticContentModelV4:
     atom_payloads = []
     for index in range(5):
         text = f"fragment text {index}"
@@ -54,7 +54,7 @@ def semantic_model(*, with_group: bool = False) -> SemanticContentModelV4:
             start=0,
             end=len(atom.text),
             exact_text=atom.text,
-            semantic_role="paragraph",
+            semantic_role=(fragment_roles[index] if fragment_roles and index < len(fragment_roles) else "paragraph"),
             sequence_index=index,
         )
         for index, atom in enumerate(atom_set.atoms)
@@ -444,9 +444,13 @@ def test_authoring_qa_binds_beat_task_kind_and_fragment_refs():
         narrative,
         beats=tuple(role_mismatch),
     )
+    # ``step`` now accepts paragraph fragments (run 37: procedural copy is
+    # atomized as paragraphs), so the mismatch fixture pins a genuinely
+    # incompatible combination: a table_cell fragment on a step beat.
+    table_model = semantic_model(fragment_roles=("table_cell", "paragraph", "paragraph", "paragraph", "paragraph"))
     assert "BEAT_TASK_KIND_MISMATCH" in {
         issue.code
-        for issue in evaluate_authoring(page_set, semantic_model(), role_narrative).issues
+        for issue in evaluate_authoring(page_set, table_model, role_narrative).issues
     }
 
 

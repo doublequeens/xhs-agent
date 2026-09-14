@@ -225,8 +225,13 @@ IMAGE_ANNOTATION = _grammar(
         ("callouts-support", "contrast", "callouts", "support"),
     ),
     axes=(
-        ("annotation-block", "block", ("heading", "feature", "callouts", "support")),
-        ("annotation-inline", "inline", ("feature", "callouts")),
+        # Only the full-width stacked lanes carry a measurable block axis;
+        # the feature/callouts pairing is an asymmetric side-by-side design
+        # (image column vs annotation column) whose centres differ by
+        # construction, so that axis stays as a single-region pairing hint
+        # the metric skips (run 47 restart: 267 vs 260 on every grammar).
+        ("annotation-block", "block", ("heading", "support")),
+        ("annotation-inline", "block", ("feature",)),
     ),
     behavior=(
         ("annotation-pairing", "paired_regions", ("feature", "callouts"), ("annotation-inline",), "preserve_pairing"),

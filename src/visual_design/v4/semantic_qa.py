@@ -604,6 +604,27 @@ def _grouped_fragment_ids(
     return flattened, groups
 
 
+def _valid_comparison_role_sequence(roles: list[str]) -> bool:
+    """A comparison group is label-led: each label followed by 1+ values.
+
+    Real comparison tables pair one label with an operative value plus an
+    optional caution value (run 42: "按压取粉…" + "⚠️ 平衡取粉量…"), so the
+    strict label/value alternation was over-constrained.
+    """
+
+    if not roles or roles[0] != "comparison_label":
+        return False
+    has_value = False
+    for role in roles[1:]:
+        if role == "comparison_label":
+            if not has_value:
+                return False
+            has_value = False
+        else:
+            has_value = True
+    return has_value
+
+
 def _validate_semantic_relations(
     atom_set: ContentAtomSetV4 | None,
     model: SemanticContentModelV4 | None,
@@ -681,13 +702,9 @@ def _validate_semantic_relations(
         roles = [fragment_by_id[ref].semantic_role for ref in refs if ref in fragment_by_id]
         valid = (
             len(refs) > 0
-            and len(refs) % 2 == 0
             and len(roles) == len(refs)
             and all(ref in verified_ids for ref in refs)
-            and all(
-                roles[index : index + 2] == ["comparison_label", "comparison_value"]
-                for index in range(0, len(roles), 2)
-            )
+            and _valid_comparison_role_sequence(roles)
         )
         if valid:
             valid_comparison_ids.extend(refs)

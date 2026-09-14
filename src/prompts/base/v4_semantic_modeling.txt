@@ -8,16 +8,39 @@ layouts, template families, or page assignments.
 Your response may contain only:
 
 - source atom IDs already present in the supplied ContentAtomSet;
-- integer, zero-based, half-open slice bounds (start inclusive, end exclusive);
-- one of the allowed semantic roles;
+- one of the `allowed_semantic_roles` listed for each source atom;
+- explicit integer slice bounds ONLY when you intentionally split one source
+  atom into consecutive non-overlapping sub-fragments;
 - parent fragment IDs and semantic group IDs/relationships.
 
-Every source atom must be covered exactly once in logical source order by one
-or more non-overlapping slices. Slices must reconstruct each atom character by
-character. Preserve table header, row, and cell order and preserve all
-structural relationships. Never invent an atom ID or visible text. The
-application will reconstruct exact_text locally from persisted atoms; any text
-you return would be ignored.
+Fragments:
+
+- Emit exactly one fragment per source atom by default. For such whole-atom
+  fragments omit `start`, `end`, and `sequence_index` entirely; the
+  application derives whole-atom bounds and source order locally from the
+  persisted atoms. Never count characters yourself and never guess atom
+  lengths.
+- Choose each fragment's `semantic_role` from the atom's
+  `allowed_semantic_roles` list exactly; do not substitute other role names
+  even when the content looks like a heading or a list item.
+- Only when one atom genuinely needs a semantic split, emit several fragments
+  for it in source order, each with explicit integer `start`/`end` bounds
+  that exactly cover the atom with no gap and no overlap.
+
+Groups:
+
+- List `fragment_ids` in source order and omit `ordering`; the application
+  assigns group order from the array order.
+- Return only semantic groups (steps, checklists, comparisons, logical
+  sections). Do NOT return any table, table_header, table_row, or row
+  groups: the application rebuilds the exact table header/row structure
+  locally from the persisted table projection.
+
+Every source atom must be covered exactly once in logical source order. The
+application reconstructs each fragment's exact text locally from persisted
+atoms; any text you return would be ignored. Preserve table header, row, and
+cell order and preserve all structural relationships. Never invent an atom ID
+or visible text.
 
 Return only the strict structured response object with `fragments` and
 `groups`; do not include explanations, prompts, credentials, file paths, raw

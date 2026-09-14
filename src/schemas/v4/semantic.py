@@ -159,24 +159,35 @@ class SemanticContentModelV4(_FrozenSemanticV4):
 
 
 class SemanticModelingDraftFragmentV4(_FrozenSemanticV4):
-    """Strict provider response fragment; intentionally contains no visible text."""
+    """Strict provider response fragment; intentionally contains no visible text.
+
+    ``start``, ``end``, and ``sequence_index`` are intentionally optional:
+    providers demonstrably cannot count characters or maintain continuous
+    counters (runs 27/30/31/32). Omitted values are derived deterministically
+    by the semantic node — whole-atom bounds and source order — while explicit
+    values are kept and still face the full Q0 hard gate.
+    """
 
     fragment_id: StrictStr = Field(min_length=1)
     source_atom_id: StrictStr = Field(min_length=1)
-    start: StrictInt = Field(ge=0)
-    end: StrictInt = Field(gt=0)
+    start: StrictInt | None = Field(default=None, ge=0)
+    end: StrictInt | None = Field(default=None, gt=0)
     semantic_role: SemanticRoleV4
     parent_fragment_id: StrictStr | None = None
-    sequence_index: StrictInt = Field(ge=0)
+    sequence_index: StrictInt | None = Field(default=None, ge=0)
 
 
 class SemanticModelingDraftGroupV4(_FrozenSemanticV4):
-    """Strict provider response group; references only draft fragment IDs."""
+    """Strict provider response group; references only draft fragment IDs.
+
+    ``ordering`` is optional for the same reason: the declared array order is
+    the group order, assigned locally by the semantic node.
+    """
 
     group_id: StrictStr = Field(min_length=1)
     group_kind: StrictStr = Field(min_length=1)
     fragment_ids: tuple[StrictStr, ...] = ()
-    ordering: StrictInt = Field(ge=0)
+    ordering: StrictInt | None = Field(default=None, ge=0)
 
 
 class SemanticModelingDraftV4(_FrozenSemanticV4):

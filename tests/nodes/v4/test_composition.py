@@ -449,3 +449,22 @@ def test_visual_priority_must_be_page_local_and_unique() -> None:
             family="pink_red",
             narrative=_narrative(page),
         )
+
+
+def test_primary_focus_lands_in_first_region_regardless_of_order() -> None:
+    """Run 43: UNBALANCED_REGIONS — round-robin placement put the primary
+    focus into a support region when it was not the first fragment. The
+    primary focus must always land in the grammar's first region."""
+
+    page = _page_brief(
+        fragment_refs=("fragment-1", "fragment-2", "fragment-3"),
+        visual_priority=("fragment-2", "fragment-1"),
+    )
+    narrative = _narrative(
+        page,
+        target_fragment_refs=("fragment-1", "fragment-2", "fragment-3"),
+    )
+    program = build_layout_program(page, "editorial_hero", family="pink_red", narrative=narrative)
+    placement_by_ref = {p.fragment_ref: p for p in program.fragment_placements}
+    first_region = program.regions[0].region_id
+    assert placement_by_ref["fragment-2"].region_id == first_region

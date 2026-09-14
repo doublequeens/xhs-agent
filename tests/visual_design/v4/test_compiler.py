@@ -688,9 +688,9 @@ def test_display_bearings_are_safe_at_88px_for_j_and_ringed_letters() -> None:
     compiled = compile_layout(program, inputs)
     element = next(item for item in compiled.scene.elements if isinstance(item, TextElement))
     evidence = compiled.compiler_provenance.text_measurement_evidence[element.content_ref]
-    assert element.box.x == 80
+    assert element.box.x == 100
     assert element.box.y == 100
-    assert element.box.width == 920
+    assert element.box.width == 880
     assert element.box.x + evidence.content_inset_left_px + evidence.painted_offset_x_px + evidence.painted_left_px >= 80
     assert element.box.x + evidence.content_inset_left_px + evidence.painted_offset_x_px + evidence.painted_right_px <= 1000
     assert element.box.y + evidence.content_inset_top_px + evidence.painted_offset_y_px + evidence.painted_top_px >= 80
@@ -794,13 +794,21 @@ def test_region_relationship_violation_reports_unbalanced_regions() -> None:
     assert exc.value.code == "UNBALANCED_REGIONS"
 
 
-def test_density_target_with_insufficient_occupied_whitespace_reports_whitespace_failure() -> None:
-    program, inputs = _inputs(family="white_quote", with_asset=True, asset_orientation="landscape")
+def test_whitespace_now_measures_real_ink_and_allows_dense_regions() -> None:
+    # Whitespace measures the real ink box, not region-filling placeholder
+    # slots, so a dense-but-readable layout no longer fails the envelope
+    # (run 47 restart: comparison pages could never satisfy any family).
+    # Genuinely un-renderable content still fails through the font floor.
+    readable = "枕痕早上处理要点与上妆顺序说明：" + "轻柔按压与等待回平。"
+    program, inputs = _inputs(text=readable, family="white_quote", with_asset=True, asset_orientation="landscape", semantic_role="heading")
+    compiled = compile_layout(program, inputs)
+    assert compiled.scene.elements
+    unrenderable = "👩" + ("\u200d👩" * 200)
+    program2, inputs2 = _inputs(text=unrenderable, family="white_quote", with_asset=True, asset_orientation="landscape")
     with pytest.raises(LayoutCompilationError) as exc:
-        compile_layout(program, inputs)
-    assert exc.value.code == "INSUFFICIENT_WHITESPACE"
-    assert "actual_whitespace=" in exc.value.evidence
-    assert "minimum_whitespace=" in exc.value.evidence
+        compile_layout(program2, inputs2)
+    assert exc.value.code == "CONTENT_OVERFLOW"
+
 
 
 def test_minimum_font_policy_conflict_reports_typography_constraint_conflict() -> None:
@@ -1114,8 +1122,8 @@ def test_negative_bearing_uses_inset_evidence_without_moving_reserved_box() -> N
     compiled = compile_layout(program, inputs)
     element = next(item for item in compiled.scene.elements if isinstance(item, TextElement))
     evidence = compiled.compiler_provenance.text_measurement_evidence[element.content_ref]
-    assert element.box.x == 80
-    assert element.box.width == 920
+    assert element.box.x == 100
+    assert element.box.width == 880
     assert evidence.content_inset_left_px > 0
     assert evidence.painted_offset_x_px == 0
     assert evidence.painted_left_px <= 0

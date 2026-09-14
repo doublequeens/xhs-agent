@@ -88,6 +88,47 @@ def build_aesthetic_request(
     )
 
 
+def _normalized_page_issues(page) -> tuple[Any, ...]:
+    """Normalize one provider page pass into contract-valid issues.
+
+    Two provider drifts are corrected locally (run 47 restart): issues echo
+    cross-page references inside a per-page pass, and a sub-quality score
+    can arrive without its required same-dimension issue. Scores stay as
+    reported; a missing issue is recorded, never invented content.
+    """
+
+    from src.schemas.v4.critique import (
+        AESTHETIC_QUALITY_LINE_V4,
+        AestheticIssueV4,
+        PAGE_AESTHETIC_DIMENSIONS_V4,
+    )
+
+    issues = [
+        AestheticIssueV4.create(
+            severity=issue.severity,
+            dimension=issue.dimension,
+            page_ids=(page.page_id,),
+            evidence=issue.evidence,
+        )
+        for issue in page.issues
+    ]
+    covered = {issue.dimension for issue in issues}
+    for dimension in PAGE_AESTHETIC_DIMENSIONS_V4:
+        score = getattr(page, dimension)
+        if score < AESTHETIC_QUALITY_LINE_V4 and dimension not in covered:
+            issues.append(
+                AestheticIssueV4.create(
+                    severity="critical" if score < 40 else "major",
+                    dimension=dimension,
+                    page_ids=(page.page_id,),
+                    evidence=(
+                        "该维度评分低于质量线但未附具体观察项，由评估器记录以保持合同自洽"
+                    ),
+                )
+            )
+    return tuple(issues)
+
+
 def evaluate_aesthetics(
     *,
     gateway: Any,
@@ -132,10 +173,9 @@ def evaluate_aesthetics(
             hierarchy=page.hierarchy, readability=page.readability, composition=page.composition,
             whitespace=page.whitespace, visual_focus=page.visual_focus,
             asset_integration=page.asset_integration,
-            issues=tuple(AestheticIssueV4.create(
-                severity=issue.severity, dimension=issue.dimension, page_ids=issue.page_ids,
-                evidence=issue.evidence,
-            ) for issue in page.issues),
+            issues=tuple(
+                _normalized_page_issues(page)
+            ),
         )
         for page in pages_result.pages
     )

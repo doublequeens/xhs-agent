@@ -23,6 +23,7 @@ integration tests may monkeypatch any node before ``create_graph_v4``.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -67,6 +68,35 @@ def _get_v4_gateway() -> Any:
 
         _V4_GATEWAY = get_v4_gateway()
     return _V4_GATEWAY
+
+
+def _asset_resolver_node_with_providers(node_fn):
+    """Bind the production asset providers lazily, as the v3 graph does.
+
+    Pexels supplies licensed search when ``PEXELS_API_KEY`` is set; the
+    Gemini image provider supplies generation. Unconfigured providers stay
+    ``None`` and the resolver fails loudly only when a directive actually
+    needs them (run 47 restart: required directives aborted because the v4
+    graph wired no providers at all).
+    """
+
+    cached: dict[str, object] = {}
+
+    def _action(state):
+        if not cached:
+            from src.asset_resolver.providers import PexelsProvider
+            from src.visual_ai import get_image_generation_provider
+
+            pexels_key = os.environ.get("PEXELS_API_KEY")
+            cached["search"] = PexelsProvider(pexels_key) if pexels_key else None
+            cached["generation"] = get_image_generation_provider()
+        return node_fn(
+            state,
+            search_provider=cached["search"],
+            generation_provider=cached["generation"],
+        )
+
+    return _action
 
 
 def _gateway_node(node_fn, *, gateway: Any | None = None):
@@ -167,6 +197,7 @@ _REVISION_REENTRY = {
     "layout_reviser": "layout_compiler",
     "render": "generic_scene_renderer",
     "visual_critic": "visual_critic",
+    "review_workspace_builder": "review_workspace_builder",
 }
 
 
@@ -175,6 +206,40 @@ def route_after_revision_v4(state: Mapping[str, Any]) -> str:
     if route not in _REVISION_REENTRY:
         raise ValueError("v4 revision route is missing or invalid")
     return route
+
+
+def _revision_node_with_aesthetic_exhaustion(node_fn, *, gateway):
+    """Q4 exhaustion routes to Human Review instead of aborting the run.
+
+    The typed revision ladder is a hard gate for Q0-Q3 failures, but per the
+    v4 contract an exhausted Q4 budget carries ``visual_needs_attention``
+    into the (already mandatory) Human Review instead of interrupting: a
+    human may then explicitly override the aesthetic verdict.
+    """
+
+    def _action(state, gateway=None):
+        try:
+            return node_fn(state, gateway=gateway) if gateway is not None else node_fn(state)
+        except VisualExecutionInterrupted as exc:
+            if exc.failure_node != "V4_VISUAL_CRITIC":
+                raise
+            critique = state.get("visual_critique_v4", state.get("visual_critique"))
+            if critique is None:
+                raise
+            return {
+                "review_status": "visual_needs_attention",
+                "review_feedback": (
+                    "Q4 审美评估预算耗尽（visual_needs_attention），需人工复核"
+                ),
+                "current_node": "V4_REVISION",
+                "route": "review_workspace_builder",
+                "visual_route": "review_workspace_builder",
+                "revision_route": "review_workspace_builder",
+            }
+
+    wrapped = _action
+    wrapped.__name__ = "v4_revision_node"
+    return wrapped
 
 
 def route_after_final_guard_v4(state: Mapping[str, Any]) -> str:
@@ -247,7 +312,9 @@ def create_graph_v4(
         "visual_authoring",
         _gateway_node(v4authoring.visual_authoring_node, gateway=gateway),
     )
-    builder.add_node("asset_resolver", v4assets.asset_resolver_node)
+    builder.add_node(
+        "asset_resolver", _asset_resolver_node_with_providers(v4assets.asset_resolver_node)
+    )
     builder.add_node(
         "composition_planning", v4composition.composition_planning_node
     )
@@ -262,7 +329,11 @@ def create_graph_v4(
     builder.add_node("human_review", v4human_review.human_review_node)
     builder.add_node("final_policy_guard", v4final_guard.final_policy_guard_v4_node)
     builder.add_node(
-        "revision", _gateway_node(v4revision.revision_node, gateway=gateway)
+        "revision",
+        _gateway_node(
+            _revision_node_with_aesthetic_exhaustion(v4revision.revision_node, gateway=gateway),
+            gateway=gateway,
+        ),
     )
     # Terminal writers: production persists through the v4 memory adapter;
     # shadow writes an isolated evaluation bundle and never reaches it.

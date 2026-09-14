@@ -64,7 +64,10 @@ NarrativeTaskKindV4 = Literal[
 # must still bind exact fragment IDs; this map only prevents a ``step`` or
 # ``checklist`` duty from being asserted over unrelated semantic roles.
 TASK_KIND_FRAGMENT_ROLES_V4: dict[str, tuple[str, ...]] = {
-    "cover_hook": ("title", "cover", "heading", "paragraph"),
+    # ``note`` is the atomizer's remark/disclaimer role; disclaimers are
+    # required on covers and remarks legitimately accompany every page kind,
+    # so it is allowed on every task kind (run 46: cover disclaimer).
+    "cover_hook": ("title", "cover", "heading", "paragraph", "note"),
     "context": ("heading", "paragraph", "quote", "note"),
     "diagnosis": (
         "heading",
@@ -74,7 +77,7 @@ TASK_KIND_FRAGMENT_ROLES_V4: dict[str, tuple[str, ...]] = {
         "comparison_value",
         "note",
     ),
-    "step": ("step", "list_item"),
+    "step": ("step", "list_item", "paragraph", "note"),
     "comparison": (
         "comparison_label",
         "comparison_value",
@@ -82,8 +85,9 @@ TASK_KIND_FRAGMENT_ROLES_V4: dict[str, tuple[str, ...]] = {
         "table_row",
         "table_cell",
         "paragraph",
+        "note",
     ),
-    "checklist": ("checklist_item", "list_item", "heading", "paragraph"),
+    "checklist": ("checklist_item", "list_item", "heading", "paragraph", "note"),
     "evidence": (
         "evidence",
         "paragraph",
@@ -91,9 +95,10 @@ TASK_KIND_FRAGMENT_ROLES_V4: dict[str, tuple[str, ...]] = {
         "table_row",
         "table_cell",
         "comparison_value",
+        "note",
     ),
     "summary": ("paragraph", "quote", "closing", "heading", "note"),
-    "closing": ("closing", "quote", "paragraph", "heading"),
+    "closing": ("closing", "quote", "paragraph", "heading", "note"),
 }
 
 ALLOWED_COMPOSITIONS_V4 = (
@@ -794,6 +799,7 @@ AuthoringIssueCodeV4 = Literal[
     "HASH_BINDING_MISMATCH",
     "NARRATIVE_ROLE_EMPTY",
     "NARRATIVE_ROLE_REPEATED",
+    "PAGE_CONTENT_OVERSIZED",
     "BEAT_OWNERSHIP_MISSING",
     "BEAT_OWNERSHIP_UNKNOWN",
     "BEAT_OWNERSHIP_DUPLICATED",
