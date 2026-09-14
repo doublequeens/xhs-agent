@@ -186,6 +186,9 @@ class PageBriefSetV5(_FrozenV5):
             for page in self.pages
         ):
             raise ValueError("page briefs must share the set-level source hashes")
+        beat_refs = [page.beat_ref for page in self.pages]
+        if len(set(beat_refs)) != len(beat_refs):
+            raise ValueError("page beat anchors must be unique across the set")
         payload = self.model_dump(mode="json", exclude={"canonical_sha256"}, exclude_none=True)
         if self.canonical_sha256 != canonical_sha256_v5(payload):
             raise ValueError("v5 page brief set canonical sha256 does not match payload")
