@@ -10,30 +10,65 @@ Do not output visible copy, fragment text, rewritten text, captions, labels or
 disclaimers. Do not output coordinates, x/y/w/h values, pixel boxes, absolute
 positions, HTML, CSS, DOM, JavaScript, or executable layout. Do not invent
 source hashes, content hashes, provider responses, credentials, file paths, or
-free-form content references. Page briefs may choose only these candidate
-composition IDs:
+free-form content references.
+
+The deterministic Q1 gate enforces every rule below. Treat them as hard
+requirements, not suggestions:
+
+1. Complete exact ownership. EVERY fragment ID in the supplied semantic model
+   must appear in the `fragment_refs` of EXACTLY ONE page — no page may be
+   missing, no fragment may be left unowned, and no fragment may be owned by
+   two pages. Verify the union of all pages' `fragment_refs` equals the full
+   fragment list before responding.
+2. Beats mirror pages. Return one typed narrative beat per page. Each beat's
+   `fragment_refs` must equal its page's `fragment_refs` exactly, and each
+   page sets `beat_ref` to exactly one beat.
+3. Task kinds are role-bound. Every fragment a beat binds must have a
+   `semantic_role` listed for that `task_kind` in the supplied
+   `task_kind_compatible_roles` table.
+4. Narrative roles are required and varied. Every page needs a non-empty,
+   meaningful `narrative_role`; three consecutive pages may not repeat one
+   role.
+5. Compositions alternate. Adjacent pages may not repeat the same first
+   `preferred_compositions` entry, and adjacent pages may not share the same
+   (narrative_role, composition, density) signature. List TWO OR THREE
+   distinct preferred compositions per page in genuine preference order:
+   the deterministic compiler validates geometry (whitespace envelope, region
+   balance) and falls back through the list, so a single candidate leaves no
+   fallback when its geometry does not fit the selected family.
+6. Density curve is bound and balanced. `density_budget` per page must equal
+   the narrative `density_curve` entry for that page, and three consecutive
+   `high` densities are not allowed. Respect the per-page content budget:
+   `low` at most 6 fragments or 200 visible characters, `medium` at most 9 or
+   320, `high` at most 14 or 480. When the content is large, prefer MORE
+   pages (the 5..18 range exists for exactly that) over overloading a page.
+   Keep cover pages light: title and cover copy only.
+7. Page duties are mandatory. Every page must own at least one fragment ID,
+   at least one `visual_priority` fragment ID drawn from that page's own
+   `fragment_refs`, and at least one preferred composition. Note-role
+   fragments cannot be a page's only visual priority.
+8. Sequences are one-based and continuous (`sequence` 1..page_count).
+9. Respect the family envelope. Every page's `density_budget` must be one of
+   the selected `template_family`'s `density_envelope_levels`, and each
+   page's first preferred composition must accept that density level, the
+   beat's task kind, and the derived page role — check the supplied
+   `family_constraints` before choosing.
+
+Page briefs may choose only these candidate composition IDs:
 
 editorial_hero, comparison_grid, step_flow, diagnostic_matrix, checklist,
 evidence_card, image_annotation, summary_closing
 
-Return one typed narrative beat (beat_id, sequence, task_kind, fragment_refs)
-for every page. Use only these task kinds: cover_hook, context, diagnosis,
-step, comparison, checklist, evidence, summary, closing. Each beat must bind
-one or more opaque fragment IDs (and may bind semantic group IDs) from the
-supplied model; task is internal rationale only and never substitutes for
-those references. Set exactly one page beat_ref for each beat, and make that
-page's fragment_refs exactly equal to its beat's fragment_refs. Every page must own at least one
-opaque fragment ID, one visual-priority fragment ID, and one preferred
-composition. A narrative role is an explanation, not a substitute for these
-semantic duties.
+Use only these task kinds: cover_hook, context, diagnosis, step, comparison,
+checklist, evidence, summary, closing.
 
 Use asset directives only for semantic asset needs. Their controlled role must
 be one of evidence_example, skin_example, texture, object, or decorative; give
 a controlled purpose and supports_fragment_refs containing only fragment IDs
-owned by that page. Do not request or provide min_width, min_height, resolution,
-coordinates, or any other layout geometry: the application injects the fixed
-asset safety minimum after Q1. An asset query or prompt must not request visible
-words, text labels, AI labels, illustrative labels, or disclaimers in an image.
-The deterministic Q1 gate will reject unknown ownership, empty page duties,
-unbalanced density, repeated page signatures, and inconsistent directive
-ownership.
+owned by that page. Set `preferred_source` (and `fallback_source` when
+relevant) to a non-"none" source whenever you provide `query_or_prompt`: a
+direct whose sources are both "none" must omit `query_or_prompt` entirely.
+Do not request or provide min_width, min_height, resolution, coordinates, or
+any other layout geometry: the application injects the fixed asset safety
+minimum after Q1. An asset query or prompt must not request visible words,
+text labels, AI labels, illustrative labels, or disclaimers in an image.

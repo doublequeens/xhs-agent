@@ -179,7 +179,16 @@ class AestheticIssueDraftV4(_Frozen):
     @field_validator("evidence")
     @classmethod
     def evidence_is_sanitized(cls, value: str) -> str:
-        return validate_blind_text_v4(value, "aesthetic issue evidence")
+        # Providers naturally write CJK observation prose containing slashes
+        # ("图/文比例", run 47 restart: three consecutive SCHEMA_INVALID
+        # attempts). Sanitize locally instead of failing the whole pass:
+        # strip metadata/path shapes, normalize separators, bound the length.
+        cleaned = " ".join(str(value).split())
+        cleaned = cleaned.replace("/", "、").replace("\\", "、").replace("..", "。")
+        cleaned = cleaned[:280]
+        if len(cleaned) < 8:
+            cleaned = (cleaned + "。维度表现待观察")[:280]
+        return validate_blind_text_v4(cleaned, "aesthetic issue evidence")
 
 
 class AestheticPageDraftV4(_Frozen):

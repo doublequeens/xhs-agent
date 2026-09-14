@@ -7,6 +7,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+# Approximate per-page content budgets by density level. Calibrated from the
+# run-40 whitespace overflow (11 fragments / 248 characters / low density →
+# 0.254 whitespace vs 0.480 minimum) with headroom for legitimate layouts.
+_PAGE_FRAGMENT_BUDGETS = {"low": 6, "medium": 9, "high": 14}
+_PAGE_CHARACTER_BUDGETS = {"low": 200, "medium": 320, "high": 480}
+
 from src.schemas.content_lock import ContentLock
 from src.schemas.v4.content import ContentAtomSetV4, canonical_sha256_v4
 from src.schemas.v4.direction import (
@@ -813,6 +819,39 @@ def evaluate_authoring(
                         page_id=page.page_id or None,
                     ),
                 )
+            if model is not None:
+                # Approximate content-volume guard for the density budget.
+                # The deterministic layout compiler measures actual occupied
+                # area against the family whitespace envelope (run 40:
+                # INSUFFICIENT_WHITESPACE on an 11-fragment low-density cover);
+                # catching the obvious overloads here turns them into an
+                # actionable REPAGINATE revision instead of a hard interrupt.
+                owned_characters = sum(
+                    len(fragments_by_id[ref].exact_text)
+                    for ref in page.fragment_refs
+                    if ref in fragments_by_id
+                )
+                fragment_budget = _PAGE_FRAGMENT_BUDGETS.get(page.density_budget)
+                character_budget = _PAGE_CHARACTER_BUDGETS.get(page.density_budget)
+                if (
+                    fragment_budget is not None
+                    and len(page.fragment_refs) > fragment_budget
+                ) or (
+                    character_budget is not None
+                    and owned_characters > character_budget
+                ):
+                    _append_unique(
+                        issues,
+                        _issue(
+                            "PAGE_CONTENT_OVERSIZED",
+                            location=f"pages[{page.sequence}].fragment_refs",
+                            message=(
+                                "page content volume exceeds its density budget;"
+                                " move fragments to another page or raise the page density"
+                            ),
+                            page_id=page.page_id or None,
+                        ),
+                    )
             if _scan_forbidden(_payload(page) or {}):
                 _append_unique(
                     issues,

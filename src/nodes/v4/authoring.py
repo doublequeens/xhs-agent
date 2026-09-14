@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from src.schemas.v4.content import (
     ContentAtomSetV4,
     VisibleCopyProjectionV4,
     canonical_sha256_v4,
+    validate_persisted_contract,
 )
 from src.schemas.v4.direction import (
     AssetDirectiveV4,
@@ -27,15 +29,20 @@ from src.schemas.v4.direction import (
     PageBriefSetCandidateV4,
     PageBriefSetV4,
     PageBriefV4,
+    TASK_KIND_FRAGMENT_ROLES_V4,
     VisualAuthoringDraftV4,
     VisualDirectionPlanV4,
+    canonical_direction_sha256_v4,
 )
 from src.schemas.v4.semantic import SemanticContentModelV4, SemanticQAResultV4
 from src.visual_ai.protocols import InvocationPolicy, InvocationRequest
+from src.nodes.v4.revision_feedback import revision_feedback
 from src.visual_design.v4.authoring_qa import (
     AuthoringCandidatePreflightV4,
     evaluate_authoring,
 )
+from src.visual_design.v4.grammars import GRAMMARS
+from src.visual_design.v4.tokens import FAMILY_TOKENS
 from src.nodes.v4.semantic import route_after_semantic_qa
 
 
@@ -53,20 +60,14 @@ def _required_identity(state: Mapping[str, Any], field_name: str) -> str:
 
 
 def _coerce(value: Any, model_type: type[Any], field_name: str) -> Any:
-    raw = value.model_dump(mode="python") if isinstance(value, model_type) else value
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"visual_authoring requires persisted {field_name}")
-    try:
-        checked = model_type.model_validate(raw)
-    except Exception as exc:
-        raise ValueError(f"visual_authoring persisted {field_name} is invalid") from exc
-    if model_type is ContentLock:
-        expected = canonical_sha256_v4(
-            checked.model_dump(mode="json", exclude={"canonical_sha256"})
-        )
-        if checked.canonical_sha256 != expected:
-            raise ValueError(f"visual_authoring persisted {field_name} hash is invalid")
-    return checked
+    # Checkpoint rebuilds leave nested tuples as lists; strict contracts only
+    # accept them through the JSON seam (same boundary as the revision node).
+    if isinstance(value, model_type) or isinstance(value, Mapping):
+        try:
+            return validate_persisted_contract(value, model_type)
+        except Exception as exc:
+            raise ValueError(f"visual_authoring persisted {field_name} is invalid") from exc
+    raise ValueError(f"visual_authoring requires persisted {field_name}")
 
 
 def _load_prompt() -> str:
@@ -114,10 +115,11 @@ def _revalidate_q0(state: Mapping[str, Any]) -> tuple[
     model_value = state.get("semantic_content_model", state.get("semantic_model"))
     model = _coerce(model_value, SemanticContentModelV4, "semantic_content_model")
     persisted_value = state.get("semantic_qa_result")
-    if isinstance(persisted_value, SemanticQAResultV4):
-        persisted = SemanticQAResultV4.model_validate(persisted_value.model_dump(mode="python"))
-    elif isinstance(persisted_value, Mapping):
-        persisted = SemanticQAResultV4.model_validate(persisted_value)
+    if isinstance(persisted_value, SemanticQAResultV4) or isinstance(persisted_value, Mapping):
+        try:
+            persisted = validate_persisted_contract(persisted_value, SemanticQAResultV4)
+        except Exception as exc:
+            raise ValueError("visual_authoring requires a valid semantic_qa_result") from exc
     else:
         raise ValueError("visual_authoring requires persisted semantic_qa_result")
 
@@ -131,10 +133,46 @@ def _revalidate_q0(state: Mapping[str, Any]) -> tuple[
     return atom_set, lock, projection, model, persisted
 
 
+def _family_constraints() -> dict[str, Any]:
+    """Static per-family composition envelope for the authoring provider.
+
+    The deterministic composition planner rejects a page whose density falls
+    outside the selected family envelope or whose composition is
+    task/role/density incompatible (runs 26/39). The provider can only avoid
+    those violations if the envelopes are on the wire.
+    """
+
+    _level_values = {"low": 0.25, "medium": 0.5, "high": 0.75}
+
+    def _levels(envelope: Any) -> list[str]:
+        return [
+            level
+            for level, value in _level_values.items()
+            if envelope.low <= value <= envelope.high
+        ]
+
+    return {
+        family: {
+            "density_envelope_levels": _levels(tokens.density_envelope),
+            "minimum_whitespace_ratio": round(tokens.whitespace_envelope.low, 3),
+            "compositions": {
+                grammar_id: {
+                    "density_levels": _levels(grammar.density_range),
+                    "allowed_task_kinds": list(grammar.allowed_narrative_roles),
+                    "allowed_page_roles": list(grammar.allowed_page_roles),
+                }
+                for grammar_id, grammar in GRAMMARS.items()
+            },
+        }
+        for family, tokens in FAMILY_TOKENS.items()
+    }
+
+
 def _request_payload(
     atom_set: ContentAtomSetV4,
     lock: ContentLock,
     model: SemanticContentModelV4,
+    feedback: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # Fragment metadata is enough to choose page tasks.  Exact visible text is
     # intentionally not sent as an output field and is reconstructed locally
@@ -158,13 +196,16 @@ def _request_payload(
         }
         for group in model.groups
     )
-    return {
-        "prompt": _load_prompt(),
+    context = {
         "content_atom_set_sha256": atom_set.canonical_sha256,
         "content_lock_sha256": lock.canonical_sha256,
         "semantic_content_model_sha256": model.canonical_sha256,
         "fragments": fragments,
         "groups": groups,
+        "task_kind_compatible_roles": {
+            kind: list(roles) for kind, roles in TASK_KIND_FRAGMENT_ROLES_V4.items()
+        },
+        "family_constraints": _family_constraints(),
         "constraints": {
             "allow_visible_text_output": False,
             "allow_fragment_text_output": False,
@@ -175,6 +216,22 @@ def _request_payload(
             "page_count_range": "5..18",
             "one_template_family": True,
         },
+    }
+    # As in semantic modeling, metadata alone never reaches the SDK prompt.
+    # Only this explicit contract context is sent, never the whole state.
+    prompt = _load_prompt() + "\nAuthoring input JSON:\n" + json.dumps(
+        context, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    if feedback is not None:
+        context = {**context, "revision_feedback": feedback}
+        prompt += (
+            "\nRevision feedback — the previous visual authoring attempt failed"
+            " these checks; fix them:\n"
+            + json.dumps(feedback, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        )
+    return {
+        **context,
+        "prompt": prompt,
     }
 
 
@@ -223,6 +280,112 @@ def _derive_page_brief(value: PageBriefCandidateV4) -> PageBriefV4:
     )
 
 
+def _normalize_density_curve(draft: VisualAuthoringDraftV4) -> VisualAuthoringDraftV4:
+    """Break any run of three or more consecutive high-density pages.
+
+    Q1 forbids three consecutive ``high`` densities (run 45:
+    DENSITY_CURVE_UNBALANCED), but the provider legitimately wants dense
+    middles. Clamping every third ``high`` in such a run down to ``medium``
+    — in both the narrative curve and the page budgets so they stay equal —
+    is deterministic constraint satisfaction, not a content decision.
+    """
+
+    curve = list(draft.narrative.density_curve)
+    pages = list(draft.page_brief_set.pages)
+    if len(curve) != len(pages) or not curve:
+        return draft
+    changed = False
+    for index in range(2, len(curve)):
+        if curve[index - 2] == curve[index - 1] == curve[index] == "high":
+            curve[index] = "medium"
+            changed = True
+    if not changed:
+        return draft
+    updated_pages = tuple(
+        page.model_copy(update={"density_budget": curve[index]})
+        if page.density_budget != curve[index]
+        else page
+        for index, page in enumerate(pages)
+    )
+    narrative = draft.narrative.model_copy(update={"density_curve": tuple(curve)})
+    return VisualAuthoringDraftV4(
+        narrative=narrative,
+        page_brief_set=PageBriefSetDraftV4(pages=updated_pages),
+    )
+
+
+def _normalize_adjacent_first_compositions(
+    pages: tuple[PageBriefDraftV4, ...],
+    narrative: CarouselNarrativeV4 | None = None,
+) -> tuple[PageBriefDraftV4, ...]:
+    """Normalize per-page composition preferences deterministically.
+
+    Q1 forbids adjacent pages repeating the same first preferred composition
+    (run 41: a single COMPOSITION_REPEATED exhausted the whole candidate).
+    Every page declares a candidate list; choosing the first entry that
+    differs from the previous page's choice is deterministic constraint
+    satisfaction over the provider's own candidates, not a new decision. A
+    page with no alternative keeps its declared order and faces Q1 as-is.
+
+    Single-candidate pages also gain one task-kind-compatible backup
+    (run 47 restart: Q2's CHANGE_GRAMMAR repair aborted because no page had a
+    second grammar to switch to). The backup never becomes the first choice
+    here; it only keeps the deterministic repair ladder usable.
+    """
+
+    task_kind_by_beat = {
+        beat.beat_id: beat.task_kind
+        for beat in (narrative.beats if narrative is not None else ())
+    }
+    from src.schemas.v4.direction import ALLOWED_COMPOSITIONS_V4
+    from src.visual_design.v4.grammars import GRAMMARS
+
+    def _backup_grammar(page: PageBriefDraftV4, forbidden: set[str]) -> str | None:
+        task_kind = task_kind_by_beat.get(page.beat_ref)
+        if task_kind is None:
+            return None
+        for grammar_id in ALLOWED_COMPOSITIONS_V4:
+            if grammar_id in forbidden:
+                continue
+            if task_kind in GRAMMARS[grammar_id].allowed_narrative_roles:
+                return grammar_id
+        return None
+
+    # Pass 1: ensure at least two candidates per page.
+    backed: list[PageBriefDraftV4] = []
+    for page in pages:
+        existing = tuple(page.preferred_compositions)
+        if len(existing) < 2:
+            backup = _backup_grammar(page, set(existing))
+            if backup is not None:
+                existing = (*existing, backup)
+        if existing != tuple(page.preferred_compositions):
+            page = page.model_copy(update={"preferred_compositions": existing})
+        backed.append(page)
+
+    # Pass 2: adjacent first-choice deduplication.
+    normalized: list[PageBriefDraftV4] = []
+    previous_first: str | None = None
+    for page in backed:
+        compositions = list(page.preferred_compositions)
+        if previous_first is not None and compositions and compositions[0] == previous_first:
+            for index in range(1, len(compositions)):
+                if compositions[index] != previous_first:
+                    compositions[0], compositions[index] = compositions[index], compositions[0]
+                    break
+        if compositions:
+            page = page.model_copy(
+                update={"preferred_compositions": tuple(compositions)}
+            )
+        normalized.append(page)
+        previous_first = (
+            normalized[-1].preferred_compositions[0]
+            if normalized[-1].preferred_compositions
+            else None
+        )
+    return tuple(normalized)
+
+
 def _derive_page_brief_set_candidate(
     draft: PageBriefSetDraftV4,
     *,
@@ -230,7 +393,10 @@ def _derive_page_brief_set_candidate(
     semantic_model: SemanticContentModelV4,
     atom_set: ContentAtomSetV4,
 ) -> PageBriefSetCandidateV4:
-    pages = tuple(_derive_page_candidate(page) for page in draft.pages)
+    pages = tuple(
+        _derive_page_candidate(page)
+        for page in _normalize_adjacent_first_compositions(draft.pages, narrative)
+    )
     return PageBriefSetCandidateV4(
         page_count=narrative.page_count,
         pages=pages,
@@ -255,11 +421,14 @@ def _derive_page_brief_set(
         "content_atom_set_sha256": atom_set.canonical_sha256,
         "semantic_content_model_sha256": semantic_model.canonical_sha256,
     }
+    # PageBriefSetV4's validator hashes with ``exclude_none=True``; compute
+    # the construction hash through the exact same function (run 47 restart:
+    # a directive without ``query_or_prompt`` made the null field flip the
+    # hand-rolled payload hash).
+    staged = PageBriefSetV4.model_construct(**payload, canonical_sha256="0" * 64)
     return PageBriefSetV4(
         **payload,
-        canonical_sha256=canonical_sha256_v4(
-            {key: value for key, value in payload.items() if value is not None}
-        ),
+        canonical_sha256=canonical_direction_sha256_v4(staged, exclude_none=True),
     )
 
 
@@ -385,7 +554,12 @@ def visual_authoring_node(
         # non-empty and independent of untrusted provider output.
         page_ids=("carousel",),
         operation_kind="visual_authoring",
-        payload=_request_payload(atom_set, lock, semantic_model),
+        payload=_request_payload(
+            atom_set,
+            lock,
+            semantic_model,
+            feedback=revision_feedback(state.get("revision_history_v4", ())),
+        ),
     )
 
     # Gateway failures intentionally propagate.  This node owns no retry,
@@ -396,6 +570,7 @@ def visual_authoring_node(
         draft_value = gateway.invoke_structured(request, VisualAuthoringDraftV4, policy)
     try:
         draft = _revalidate_draft(draft_value)
+        draft = _normalize_density_curve(draft)
         narrative = _derive_narrative(draft.narrative, atom_set=atom_set)
         candidate = _derive_page_brief_set_candidate(
             draft.page_brief_set,
@@ -507,11 +682,12 @@ def route_after_authoring_qa(state: Mapping[str, Any]) -> str:
             content_atom_set=atom_set,
         )
         persisted_value = state.get("authoring_qa_result")
-        persisted = (
-            AuthoringQAResultV4.model_validate(persisted_value.model_dump(mode="python"))
-            if isinstance(persisted_value, AuthoringQAResultV4)
-            else AuthoringQAResultV4.model_validate(persisted_value)
-        )
+        if not isinstance(persisted_value, (AuthoringQAResultV4, Mapping)):
+            return _FAIL_ROUTE
+        try:
+            persisted = validate_persisted_contract(persisted_value, AuthoringQAResultV4)
+        except Exception:
+            return _FAIL_ROUTE
         if not fresh.passed or persisted != fresh:
             return _FAIL_ROUTE
         return _NEXT_ROUTE
