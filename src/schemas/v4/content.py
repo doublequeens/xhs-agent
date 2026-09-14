@@ -14,9 +14,11 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
 SourceFieldV4 = Literal["title", "cover_copy", "content"]
@@ -55,6 +57,30 @@ def canonical_json_v4(value: BaseModel | Mapping[str, Any] | list[Any] | tuple[A
         separators=(",", ":"),
         allow_nan=False,
     )
+
+
+def validate_persisted_contract(value: Any, model_type: type[_ModelT]) -> _ModelT:
+    """Revalidate one checkpoint-carried contract through the JSON seam.
+
+    LangGraph checkpoints rebuild pydantic contracts with ``model_construct``:
+    nested models arrive as plain dicts and tuples as lists. Strict v4
+    contracts reject Python lists for tuple fields at the Python boundary,
+    while JSON arrays are legal at the JSON boundary, so persisted contracts
+    must cross ``model_validate_json`` (run 33 resume interruption). This
+    mirrors the revision node's ``_canonical`` boundary for every producer.
+    """
+
+    import warnings
+
+    if isinstance(value, model_type):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            payload = value.model_dump(mode="json")
+    elif isinstance(value, Mapping):
+        payload = dict(value)
+    else:
+        raise TypeError("persisted v4 contract must be a mapping or its model type")
+    return model_type.model_validate_json(canonical_json_v4(payload).encode("utf-8"))
 
 
 def canonical_sha256_v4(
