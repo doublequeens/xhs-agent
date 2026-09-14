@@ -84,6 +84,14 @@ def _create_v4_graph():
     return create_graph_v4()
 
 
+def _create_v5_graph():
+    """Import the v5 graph only for a v5 (shadow) run."""
+
+    from src.graph_v5 import create_graph_v5
+
+    return create_graph_v5()
+
+
 def build_thread_id(explicit_id: str | None, now: datetime | None = None) -> str:
     if explicit_id is not None:
         return explicit_id
@@ -321,7 +329,7 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def create_initial_state(args: argparse.Namespace) -> dict:
+def create_initial_state(args: argparse.Namespace, *, workflow_version: str = "llm_scene_v4") -> dict:
     return {
         "interactive": True,
         "creator_profile": COMMUTING_BEAUTY_WOMEN_V1,
@@ -369,8 +377,8 @@ def create_initial_state(args: argparse.Namespace) -> dict:
         "review_feedback": None,
         "review_round": 0,
         "review_route": None,
-        "editorial_workflow_version": "llm_scene_v4",
-        "workflow_version": "llm_scene_v4",
+        "editorial_workflow_version": workflow_version,
+        "workflow_version": workflow_version,
         "legacy_editorial_checkpoint": False,
         "data_writed": None,
     }
@@ -1286,10 +1294,13 @@ def main():
             set_default_provider(args.provider)
 
         persisted_run = registry.get_by_thread_id(thread_id)
+        requested_version = (
+            "llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4"
+        )
         workflow_context = select_workflow_context(
             registry,
             thread_id,
-            requested_version="llm_scene_v4",
+            requested_version=requested_version,
             run_mode="production",
         )
         if persisted_run is None:
@@ -1299,13 +1310,13 @@ def main():
             )
         graph = build_graph_for_run(
             persisted_run,
-            {"llm_scene_v4": _create_v4_graph},
+            {"llm_scene_v4": _create_v4_graph, "llm_scene_v5": _create_v5_graph},
         )
         graph_ready = True
 
         database = XHSMemoryManager("data/xhs_memory.db")
         database.init_db("memory/schema.sql")
-        initial_state = create_initial_state(args)
+        initial_state = create_initial_state(args, workflow_version=workflow_context.workflow_version)
         initial_state["run_output_dir"] = _resolve_run_output_dir(thread_id)
         initial_state.update(
             {

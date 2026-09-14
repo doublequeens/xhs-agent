@@ -9,7 +9,7 @@ from typing import Literal, cast
 RunStatus = Literal["running", "interrupted", "awaiting_review", "completed"]
 RUN_STATUSES = ("running", "interrupted", "awaiting_review", "completed")
 RESUMABLE_STATUSES = ("running", "interrupted", "awaiting_review")
-WorkflowVersion = Literal["llm_scene_v3", "llm_scene_v4"]
+WorkflowVersion = Literal["llm_scene_v3", "llm_scene_v4", "llm_scene_v5"]
 RunMode = Literal["production", "shadow"]
 ExecutionState = Literal[
     "RUNNING",
