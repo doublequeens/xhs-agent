@@ -42,6 +42,38 @@ def trusted_schema_classes() -> list[type[BaseModel]]:
         if module.startswith(("src.", "memory.")) and cls not in seen:
             seen.add(cls)
             trusted.append(cls)
+
+    # Frozen artifact-identity dataclasses also cross the checkpoint boundary
+    # as typed msgpack blobs.  Without an allowlist entry they deserialize
+    # degraded to plain dicts and downstream contract checks lose the trusted
+    # artifact identity (run 26, 2026-09-09).
+    import dataclasses
+    import inspect
+
+    from src.visual_runtime import artifact_identity
+
+    for member in vars(artifact_identity).values():
+        if (
+            inspect.isclass(member)
+            and dataclasses.is_dataclass(member)
+            and member.__module__ == artifact_identity.__name__
+            and member not in seen
+        ):
+            seen.add(member)
+            trusted.append(member)
+    # The v4 review workspace reference also crosses the checkpoint
+    # boundary as a typed msgpack blob (run 47 restart warning).
+    from src.review import v4_workspace as _review_workspace
+
+    for member in vars(_review_workspace).values():
+        if (
+            inspect.isclass(member)
+            and dataclasses.is_dataclass(member)
+            and member.__module__ == _review_workspace.__name__
+            and member not in seen
+        ):
+            seen.add(member)
+            trusted.append(member)
     return trusted
 
 

@@ -381,7 +381,10 @@ def load_v4_review_checkpoint_bundle(
         raise V4ReviewCheckpointError(
             "v4 review checkpoint lacks an exact state run id"
         )
-    if run_id != thread_id:
+    if run_id != thread_id and not run_id.startswith(thread_id + "_vis"):
+        # ``_visN`` suffixed run ids are the visual-restart identity produced
+        # by the deterministic semantic-restart tool: the checkpoint thread
+        # stays bound while the gateway ledger budgets on the fresh run id.
         raise V4ReviewCheckpointError(
             "v4 review checkpoint run id differs from the registry thread id"
         )

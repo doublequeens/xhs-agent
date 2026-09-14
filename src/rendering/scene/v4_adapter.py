@@ -320,11 +320,18 @@ def _raw_line_boxes(raw: Mapping[str, object]) -> tuple[RenderBoxV4, ...]:
     for item in value:
         if not isinstance(item, Mapping):
             raise V4RenderError("browser line-box evidence is malformed")
+        width = _required_float(item, "width")
+        # Range.getClientRects() emits zero-width rects at wrap boundaries
+        # (run 47 restart: the render adapter rejected the whole page on one
+        # such fragment). They carry no geometry; drop them instead of
+        # failing RenderBoxV4's positive-width contract.
+        if width <= 0:
+            continue
         boxes.append(
             RenderBoxV4(
                 x=_required_float(item, "x"),
                 y=_required_float(item, "y"),
-                width=_required_float(item, "width"),
+                width=width,
                 height=_required_float(item, "height"),
             )
         )

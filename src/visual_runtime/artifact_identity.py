@@ -543,6 +543,15 @@ def revalidate_artifact_paths(paths: ArtifactPaths) -> ArtifactPaths:
 
     if not isinstance(paths, ArtifactPaths):
         raise ArtifactIdentityError("paths must be ArtifactPaths")
+    # LangGraph checkpoint rebuilds leave tuple fields as lists; normalize
+    # the trusted base identity before any comparison (run 47 restart:
+    # "artifact base identity changed" on an identical pinned identity).
+    trusted = getattr(paths, "trusted_base_identity", None)
+    if isinstance(trusted, list):
+        try:
+            paths = replace(paths, trusted_base_identity=tuple(trusted))
+        except TypeError:
+            pass
     expected = resolve_artifact_paths(paths.base_root, paths.identity)
     for field in (
         "base_root",

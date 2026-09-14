@@ -1805,6 +1805,14 @@ def verify_review_workspace(workspace: ReviewWorkspaceV4) -> None:
         raise ReviewBindingError("workspace must be a ReviewWorkspaceV4")
     if type(workspace.reference) is not ReviewWorkspaceReferenceV4:
         raise ReviewBindingError("workspace has no trusted persisted reference")
+    # Checkpoint-rebuilt workspaces carry list-degraded tuples inside their
+    # ArtifactPaths; normalize through the pinned revalidation before any
+    # equality comparison (run 47 restart: "root or ArtifactPaths drifted"
+    # on identical paths).
+    workspace = replace(
+        workspace,
+        artifact_paths=revalidate_artifact_paths(workspace.artifact_paths),
+    )
     loaded = load_review_workspace(workspace.artifact_paths, workspace.reference)
     if workspace.root != loaded.root or workspace.artifact_paths != loaded.artifact_paths:
         raise ReviewBindingError("review workspace root or ArtifactPaths drifted")
