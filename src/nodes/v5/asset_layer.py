@@ -204,7 +204,7 @@ def apply_downgrades(page_set: PageBriefSetV5, result: AssetLayerResultV5) -> Pa
     pages = []
     for page in page_set.pages:
         if page.page_id in downgraded_pages:
-            payload = page.model_dump(mode="python")
+            payload = page.model_dump(mode="python", exclude={"canonical_sha256"})
             payload["page_kind"] = "illustration"
             payload["asset_needs"] = ()
             pages.append(_sealed_v5(PageBriefV5, payload))
