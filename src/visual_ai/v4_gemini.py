@@ -197,9 +197,13 @@ def _image_call(config: ProviderConfig, request: InvocationRequest) -> tuple[byt
             response_modalities=["IMAGE"],
             image_config=types.ImageConfig(aspect_ratio=ratio, image_size="1K"),
         )
+        # v5 generation sends reference images (photo-page retrieved assets)
+        # and prior verified-page thumbnails as conditioning inputs; the
+        # request's image_inputs channel carries them in order.
+        contents: list[Any] = [prompt, *_image_inputs(request)]
         response = client.models.generate_content(
             model=config.model,
-            contents=[prompt],
+            contents=contents,
             config=sdk_config,
         )
         outputs: list[tuple[bytes, str]] = []
