@@ -190,7 +190,10 @@ class InvocationPolicy:
 
     deadline_seconds: float
     max_attempts: int = 3
-    max_schema_repairs: int = 1
+    # Run 25: the second schema-repair re-ask succeeded after two consecutive
+    # SCHEMA_INVALID responses, but a single repair round had already aborted
+    # the invocation. Two repair rounds fit inside the three-attempt cap.
+    max_schema_repairs: int = 2
     candidate_attempt_ceiling: int = 14
     candidate_max_attempts: int | None = None
     candidate_budget: int | None = None

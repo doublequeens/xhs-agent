@@ -111,6 +111,7 @@ class VisualInvocationError(RuntimeError):
         error_class: str | None = None,
         error_code: str | None = None,
         attempt_number: int | None = None,
+        repair_detail: tuple[str, ...] = (),
     ) -> None:
         if status not in _STATUS_CODES:
             status = "TRANSPORT_FATAL"
@@ -118,6 +119,11 @@ class VisualInvocationError(RuntimeError):
         self.error_class = _safe_error_class(error_class) if error_class else status
         self.error_code = _safe_error_code(error_code, status) if error_code else status
         self.attempt_number = attempt_number
+        # Redacted field-level diagnostics for gateway repair re-asks only;
+        # never included in the message or persisted anywhere.
+        self.repair_detail = tuple(
+            line for line in repair_detail if isinstance(line, str) and len(line) <= 400
+        )[:12]
         suffix = f" ({self.error_class})"
         if attempt_number is not None:
             suffix += f" attempt={attempt_number}"
@@ -339,12 +345,62 @@ def _strip_fence(text: str) -> str:
 class _ParseFailure:
     status: str
     issue_code: str
+    detail: tuple[str, ...] = ()
+
+
+def _schema_error_summary(error: ValidationError) -> tuple[str, ...]:
+    """Redacted, bounded per-field schema diagnostics for repair prompts.
+
+    Only field locations and pydantic's fixed message text are used; provider
+    input values never cross this boundary.
+    """
+
+    summary: list[str] = []
+    for item in error.errors()[:12]:
+        location = ".".join(str(part) for part in item.get("loc", ())) or "<root>"
+        kind = str(item.get("type", "invalid"))
+        message = str(item.get("msg", ""))[:120]
+        summary.append(f"{location}: {kind}: {message}")
+    return tuple(summary)
+
+
+def _repaired_wire_json(candidate: str) -> str | None:
+    """Bounded dialect repair of one malformed provider JSON document.
+
+    Only trailing commas, missing delimiters, and similar mechanical defects
+    are repaired. Duplicate keys and non-standard constants can never survive
+    because the repaired value is re-serialized canonically; structureless
+    text is rejected outright.
+    """
+
+    import json_repair
+
+    try:
+        repaired = json_repair.repair_json(candidate, return_objects=True)
+    except Exception:
+        return None
+    if not isinstance(repaired, (dict, list)):
+        return None
+    try:
+        return json.dumps(repaired, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return None
 
 
 def _strict_parse(text: str, response_model: type[T]) -> T | _ParseFailure:
     if not isinstance(text, str) or not text.strip():
         return _ParseFailure("INVALID_JSON", "empty_response")
     candidate = _strip_fence(text)
+    try:
+        json.loads(candidate)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        # LLMs emit large fenced JSON with trailing commas or unbalanced
+        # delimiters (run 27). Repair that bounded dialect, then continue to
+        # the duplicate-key/constant preflight and wire-format validation.
+        repaired = _repaired_wire_json(candidate)
+        if repaired is None:
+            return _ParseFailure("INVALID_JSON", "invalid_json")
+        candidate = repaired
     try:
         def reject_constant(_value: str) -> Any:
             raise ValueError("non-standard JSON constant")
@@ -357,7 +413,7 @@ def _strict_parse(text: str, response_model: type[T]) -> T | _ParseFailure:
                 result[key] = value
             return result
 
-        payload = json.loads(
+        json.loads(
             candidate,
             parse_constant=reject_constant,
             object_pairs_hook=reject_duplicate_pairs,
@@ -365,9 +421,17 @@ def _strict_parse(text: str, response_model: type[T]) -> T | _ParseFailure:
     except (json.JSONDecodeError, TypeError, ValueError):
         return _ParseFailure("INVALID_JSON", "invalid_json")
     try:
-        return response_model.model_validate(payload)
-    except (ValidationError, TypeError, ValueError):
-        return _ParseFailure("SCHEMA_INVALID", "schema_validation")
+        # Validate the wire format, not json.loads' Python representation.
+        # Strict v4 contracts use tuples: JSON arrays are valid at the JSON
+        # boundary, while Python lists are correctly rejected at the Python
+        # boundary. Keep the preflight above for duplicate keys and NaN/Inf.
+        return response_model.model_validate_json(candidate)
+    except (ValidationError, TypeError, ValueError) as error:
+        return _ParseFailure(
+            "SCHEMA_INVALID",
+            "schema_validation",
+            _schema_error_summary(error) if isinstance(error, ValidationError) else (),
+        )
 
 
 def _valid_image_bytes(data: bytes, mime_type: str) -> bool:
@@ -411,7 +475,11 @@ def _safe_error_class(value: Any) -> str:
     if not isinstance(value, str):
         return "worker"
     value = value.strip().lower()
-    allowed = {"transport", "provider", "request", "worker", "input", "result_store", "candidate_budget", "ledger"}
+    allowed = {
+        "transport", "provider", "request", "worker", "input", "result_store",
+        "candidate_budget", "ledger", "schema_validation", "serialization_failure",
+        "empty_response", "invalid_json", "missing_text", "invalid_image",
+    }
     if value in allowed:
         return value
     return "worker"
@@ -743,7 +811,12 @@ class VisualLLMGateway:
                         parsed = parse_success(envelope)
                         if isinstance(parsed, _ParseFailure):
                             terminal_status = parsed.status
-                            last_error = VisualInvocationError(terminal_status, error_class=parsed.issue_code, attempt_number=attempt_number)
+                            last_error = VisualInvocationError(
+                                terminal_status,
+                                error_class=parsed.issue_code,
+                                attempt_number=attempt_number,
+                                repair_detail=parsed.detail,
+                            )
                         else:
                             value, result_bytes = parsed
                             try:
@@ -823,7 +896,17 @@ class VisualLLMGateway:
                 original_prompt = repair_payload.get("prompt", "")
                 if not isinstance(original_prompt, str):
                     original_prompt = ""
-                repair_payload["prompt"] = original_prompt + "\nReturn only JSON matching the supplied schema."
+                repair_guidance_text = "\nReturn only JSON matching the supplied schema."
+                # A repair re-ask without field-level diagnostics reproduces
+                # the same violation (runs 25/38). The parse failure carries a
+                # redacted per-field summary; surface it on the wire.
+                detail = getattr(last_error, "repair_detail", ())
+                if detail:
+                    repair_guidance_text += (
+                        "\nSchema validation errors to fix (field: type: message):\n- "
+                        + "\n- ".join(detail)
+                    )
+                repair_payload["prompt"] = original_prompt + repair_guidance_text
                 repair_payload["repair"] = True
                 repair_payload["repair_schema_sha256"] = schema_sha256
                 repair_payload["repair_guidance"] = "strict_json_and_schema"
