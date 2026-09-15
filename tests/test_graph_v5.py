@@ -26,15 +26,16 @@ def test_v5_graph_registers_generative_chain_nodes():
         "asset_layer",
         "page_generator",
         "post_qa",
-        "visual_critic",
-        "review_workspace_builder",
-        "human_review",
-        "final_policy_guard",
-        "content_writer",
     ):
         assert expected in nodes, expected
-    # v4-only layout nodes must NOT leak into the v5 graph.
-    for absent in ("visual_authoring", "asset_resolver", "composition_planning", "layout_compiler", "generic_scene_renderer"):
+    # v4-only layout nodes and the TODO(v5) downstream chain must NOT leak
+    # into the shadow graph.
+    for absent in (
+        "visual_authoring", "asset_resolver", "composition_planning",
+        "layout_compiler", "generic_scene_renderer",
+        "visual_critic", "review_workspace_builder", "human_review",
+        "final_policy_guard", "content_writer",
+    ):
         assert absent not in nodes, absent
 
 
