@@ -169,19 +169,36 @@ def create_graph_v5(
     builder.add_node("asset_layer", _asset_layer_node_with_providers(v5assets.asset_layer_node))
     builder.add_node("page_generator", _gateway_node(v5generator.page_generator_node, gateway=gateway))
 
-    from src.rendering.v5_repaint import ChromiumRepainter
+    from src.nodes.v5.text_correction import correct_page_text
 
-    _repainter = repainter
+    class _GeminiCorrector:
+        """Adapter: the post_qa repainter seam backed by Gemini text editing."""
+
+        def repaint(self, png_bytes, regions, texts):
+            page_id = regions[0].fragment_ref.rsplit("-", 1)[0] if regions else "unknown"
+            identity = {
+                "run_id": _post_qa_state.get("run_id", "run"),
+                "run_mode": _post_qa_state.get("run_mode", "shadow"),
+                "candidate_id": _post_qa_state.get("candidate_id", "c"),
+                "revision_id": _post_qa_state.get("revision_id", "r"),
+            }
+            return correct_page_text(
+                gateway=gateway or _post_qa_state.get("visual_llm_gateway"),
+                request_identity=identity,
+                page_id=_post_qa_state.get("_current_page_id", "page"),
+                png_bytes=png_bytes,
+                regions=regions,
+                texts=texts,
+            )
+
+    _post_qa_state: dict = {}
 
     def _post_qa_action(state):
+        _post_qa_state.clear()
+        _post_qa_state.update(state)
         readback = readback_fn or _gateway_readback(gateway)
-        effective_repainter = _repainter
-        if effective_repainter is None:
-            # Lazily enter the Chromium repainter for the first mismatch.
-            effective_repainter = ChromiumRepainter()
-            effective_repainter.__enter__()
-            _repainter = effective_repainter
-        return v5postqa.post_qa_node(state, readback_fn=readback, repainter=effective_repainter)
+        corrector = repainter if repainter is not None else _GeminiCorrector()
+        return v5postqa.post_qa_node(state, readback_fn=readback, repainter=corrector)
 
     _post_qa_action.__name__ = "v5_post_qa"
     builder.add_node("post_qa", _post_qa_action)
