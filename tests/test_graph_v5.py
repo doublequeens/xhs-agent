@@ -27,6 +27,7 @@ def test_v5_graph_registers_generative_chain_nodes():
         "page_generator",
         "post_qa",
         "visual_critic",
+        "review_workspace",
     ):
         assert expected in nodes, expected
     # v4-only layout nodes and the TODO(v5) downstream chain must NOT leak
@@ -46,4 +47,5 @@ def test_v5_chain_edges_are_linear_after_semantic():
     assert edges["semantic_modeling"] == "page_planning"
     assert edges["asset_layer"] == "page_generator"
     assert edges["post_qa"] == "visual_critic"
-    assert edges["visual_critic"] == "__end__"
+    assert edges["visual_critic"] == "review_workspace"
+    assert edges["review_workspace"] == "__end__"

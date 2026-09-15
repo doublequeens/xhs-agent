@@ -212,7 +212,12 @@ def create_graph_v5(
 
     builder.add_node("visual_critic", _gateway_node(v5critic.aesthetic_critic_node_v5, gateway=gateway))
     builder.add_edge("post_qa", "visual_critic")
-    builder.add_edge("visual_critic", END)
+
+    from src.nodes.v5 import review as v5review
+
+    builder.add_node("review_workspace", v5review.review_workspace_and_attestation_node)
+    builder.add_edge("visual_critic", "review_workspace")
+    builder.add_edge("review_workspace", END)
     # TODO(v5): implement a v5 aesthetic critic that works with generative
     # outputs (GenerationEvidenceV5 + PostGenerationQAResultV5) instead of
     # the v4 render_manifest chain. The v4 critic is incompatible.
