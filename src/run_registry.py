@@ -19,7 +19,7 @@ ExecutionState = Literal[
     "FAILED_FATAL",
     "COMPLETED",
 ]
-WORKFLOW_VERSIONS = ("llm_scene_v3", "llm_scene_v4")
+WORKFLOW_VERSIONS = ("llm_scene_v3", "llm_scene_v4", "llm_scene_v5")
 RUN_MODES = ("production", "shadow")
 EXECUTION_STATES = (
     "RUNNING",

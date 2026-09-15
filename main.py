@@ -36,6 +36,7 @@ from src.publishing.artifacts import (
 )
 from src.run_registry import (
     AgentRun,
+    WORKFLOW_VERSIONS,
     EXECUTION_TO_LEGACY_STATUS,
     LEGACY_STATUS_TO_EXECUTION,
     RunRegistry,
@@ -201,7 +202,8 @@ def load_versioned_run(
     effective_initial_state = {} if initial_state is None else initial_state
     if workflow_version == "llm_scene_v3":
         return load_run_state(graph, effective_config, effective_initial_state)
-    if workflow_version == "llm_scene_v4":
+    if workflow_version in ("llm_scene_v4", "llm_scene_v5"):
+        # Both carry authoritative graph state read directly, no v3 migration.
         current_state = graph.get_state(effective_config)
         run_input = None if current_state.values else effective_initial_state
         return current_state, run_input
@@ -454,11 +456,11 @@ def _is_missing_selected_v4_graph(error: BaseException) -> bool:
 def _prepare_run_for_resume(registry: RunRegistry, run: AgentRun) -> AgentRun:
     """Validate and mark an explicitly selected run without losing v4 state."""
 
-    if run.workflow_version != "llm_scene_v4":
+    if run.workflow_version not in ("llm_scene_v4", "llm_scene_v5"):
         raise RunRegistryError(
             "old checkpoint workflow_version="
             f"{run.workflow_version!r} is unsupported; remove the old checkpoint "
-            "and create a new llm_scene_v4 run"
+            "and create a new supported run"
         )
     if run.execution_state not in V4_RESUMABLE_EXECUTION_STATES:
         raise RunRegistryError(
@@ -545,14 +547,15 @@ def create_new_v4_run(
     thread_id: str,
     focus_keyword: str | None,
     run_mode: RunMode = "production",
+    workflow_version: WorkflowVersion = "llm_scene_v4",
 ) -> AgentRun:
-    """Persist a new v4 identity before selecting or constructing its graph."""
+    """Persist a new run identity before selecting or constructing its graph."""
 
     _require_new_runs_enabled()
     return registry.create_run(
         thread_id,
         focus_keyword,
-        workflow_version="llm_scene_v4",
+        workflow_version=workflow_version,
         run_mode=run_mode,
         execution_state="RUNNING",
     )
@@ -566,6 +569,9 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
             registry,
             thread_id=thread_id,
             focus_keyword=args.focus_keyword,
+            workflow_version=(
+                "llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4"
+            ),
         )
         return thread_id, True
     if args.thread_id:
@@ -597,6 +603,9 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
             registry,
             thread_id=thread_id,
             focus_keyword=args.focus_keyword,
+            workflow_version=(
+                "llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4"
+            ),
         )
         return thread_id, True
     _print_run_choices(runs, output_fn)
@@ -609,6 +618,9 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
                 registry,
                 thread_id=thread_id,
                 focus_keyword=args.focus_keyword,
+                workflow_version=(
+                    "llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4"
+                ),
             )
             return thread_id, True
         if choice == "q":
@@ -1295,7 +1307,8 @@ def main():
 
         persisted_run = registry.get_by_thread_id(thread_id)
         requested_version = (
-            "llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4"
+            os.environ.get("XHS_V5_SHADOW_WORKFLOW")
+            or ("llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4")
         )
         workflow_context = select_workflow_context(
             registry,

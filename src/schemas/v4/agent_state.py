@@ -132,6 +132,23 @@ class AgentStateV4(TypedDict, total=False):
     content_lock: Optional[ContentLock]
     content_lock_v4: Optional[ContentLock]
 
+    # --- v5 generative visual channels ---
+    v5_page_brief_set: Optional[Any]
+    v5_page_planning_issues: Optional[Any]
+    v5_asset_layer_result: Optional[Any]
+    v5_reference_assets: Optional[Any]
+    v5_reference_image_store: Optional[Any]
+    v5_asset_decisions: Optional[Any]
+    v5_art_direction: Optional[str]
+    v5_page_pngs: Optional[Any]
+    v5_generation_evidences: Optional[Any]
+    v5_post_qa_result: Optional[Any]
+    page_planning_route: Optional[str]
+    page_planning_failures: Optional[int]
+    asset_layer_route: Optional[str]
+    page_generator_route: Optional[str]
+    post_qa_route: Optional[str]
+
     # --- v4 semantic boundary (Q0) ---
     semantic_content_model: Optional[SemanticContentModelV4]
     semantic_content_model_v4: Optional[SemanticContentModelV4]

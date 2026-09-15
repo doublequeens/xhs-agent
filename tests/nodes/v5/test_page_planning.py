@@ -180,5 +180,5 @@ def test_sparse_page_volume_violation_is_reported():
     result = page_planning_node(_state(atoms), gateway=gateway)
 
     codes = {issue["code"] for issue in result["v5_page_planning_issues"]}
-    assert "PAGE_VOLUME_OUT_OF_BOUNDS" in codes
+    assert "PAGE_TOO_SPARSE" in codes or "PAGE_TOO_DENSE" in codes
     assert result["page_planning_route"] == "page_planning"

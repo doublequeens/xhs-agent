@@ -46,6 +46,13 @@ VISUAL_CHANNELS = (
     "review_status", "human_review_decision", "human_review_reference",
     "final_policy_issues", "final_policy_attestation",
     "final_content",
+    # v5 generative visual channels
+    "v5_page_brief_set", "v5_page_planning_issues", "v5_asset_layer_result",
+    "v5_reference_assets", "v5_reference_image_store", "v5_asset_decisions",
+    "v5_art_direction", "v5_page_pngs", "v5_generation_evidences",
+    "v5_post_qa_result",
+    "page_planning_route", "page_planning_failures",
+    "asset_layer_route", "page_generator_route", "post_qa_route",
     # NOTE: publish_package belongs to the content chain (assembler output)
     # and the review/publish boundary needs it — do NOT clear it here.
 )

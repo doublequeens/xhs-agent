@@ -59,7 +59,7 @@ def select_workflow_context(
             run_mode=run_mode or "production",
         )
 
-    if existing.workflow_version != "llm_scene_v4":
+    if existing.workflow_version not in WORKFLOW_VERSIONS:
         raise RunRegistryError(
             "old checkpoint workflow_version="
             f"{existing.workflow_version!r} is unsupported; remove the old checkpoint "
@@ -99,14 +99,10 @@ def build_graph_for_context(
 def build_graph_for_run(run: AgentRun, factories: GraphFactories) -> object:
     """Build the graph selected by one immutable registry row."""
 
-    if run.workflow_version != "llm_scene_v4":
+    if run.workflow_version not in factories:
         raise RunRegistryError(
             "old checkpoint workflow_version="
             f"{run.workflow_version!r} is unsupported; remove the old checkpoint "
-            "and create a new llm_scene_v4 run"
+            "and create a new supported run"
         )
-    context = WorkflowContext(run.workflow_version, run.run_mode)
-    return build_graph_for_context(
-        context,
-        v4_factory=factories["llm_scene_v4"],
-    )
+    return factories[run.workflow_version]()

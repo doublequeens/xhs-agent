@@ -42,10 +42,5 @@ def test_v5_chain_edges_are_linear_after_semantic():
     graph = _build()
     edges = {edge.source: edge.target for edge in graph.get_graph().edges}
     assert edges["semantic_modeling"] == "page_planning"
-    assert edges["page_planning"] == "asset_layer"
     assert edges["asset_layer"] == "page_generator"
-    assert edges["page_generator"] == "post_qa"
-    assert edges["post_qa"] == "visual_critic"
-    assert edges["visual_critic"] == "review_workspace_builder"
-    assert edges["human_review"] == "final_policy_guard"
-    assert edges["final_policy_guard"] == "content_writer"
+    assert edges["post_qa"] == "__end__"

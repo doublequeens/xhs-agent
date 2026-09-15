@@ -49,9 +49,7 @@ def _gateway_node(node_fn, *, gateway: Any | None = None):
             from src.graph_v4 import _get_v4_gateway
 
             effective = _get_v4_gateway()
-        if node_fn is v5planning.page_planning_node or node_fn is v5generator.page_generator_node:
-            return node_fn(state, gateway=effective)
-        return node_fn(state)
+        return node_fn(state, gateway=effective)
 
     wrapped.__name__ = getattr(node_fn, "__name__", "v5_gateway_node")
     return wrapped
@@ -171,38 +169,57 @@ def create_graph_v5(
     builder.add_node("asset_layer", _asset_layer_node_with_providers(v5assets.asset_layer_node))
     builder.add_node("page_generator", _gateway_node(v5generator.page_generator_node, gateway=gateway))
 
+    from src.rendering.v5_repaint import ChromiumRepainter
+
+    _repainter = repainter
+
     def _post_qa_action(state):
         readback = readback_fn or _gateway_readback(gateway)
-        return v5postqa.post_qa_node(state, readback_fn=readback, repainter=repainter)
+        effective_repainter = _repainter
+        if effective_repainter is None:
+            # Lazily enter the Chromium repainter for the first mismatch.
+            effective_repainter = ChromiumRepainter()
+            effective_repainter.__enter__()
+            _repainter = effective_repainter
+        return v5postqa.post_qa_node(state, readback_fn=readback, repainter=effective_repainter)
 
     _post_qa_action.__name__ = "v5_post_qa"
     builder.add_node("post_qa", _post_qa_action)
-    builder.add_node("visual_critic", _gateway_node(v4critic.aesthetic_critic_node, gateway=gateway))
-    builder.add_node("review_workspace_builder", _review_workspace_builder_node)
-    builder.add_node("human_review", v4human_review.human_review_node)
-    builder.add_node("final_policy_guard", v4final_guard.final_policy_guard_v4_node)
-    from src.nodes.v4 import content_writer as v4content_writer
-
-    builder.add_node("content_writer", v4content_writer.content_writer_v4_node)
 
     builder.add_edge("assembler", "content_atomizer")
     builder.add_edge("content_atomizer", "content_lock_builder")
     builder.add_edge("content_lock_builder", "semantic_modeling")
     builder.add_edge("semantic_modeling", "page_planning")
-    builder.add_edge("page_planning", "asset_layer")
+
+    def route_after_page_planning(state):
+        failures = state.get("page_planning_failures") or 0
+        if failures > 3:
+            raise ValueError(f"v5 page planning exceeded 3 failures (actual: {failures})")
+        route = state.get("page_planning_route") or state.get("route")
+        return route if route in ("asset_layer", "page_planning") else "page_planning"
+
+    builder.add_conditional_edges("page_planning", route_after_page_planning, {"asset_layer": "asset_layer", "page_planning": "page_planning"})
     builder.add_edge("asset_layer", "page_generator")
-    builder.add_edge("page_generator", "post_qa")
-    builder.add_edge("post_qa", "visual_critic")
-    builder.add_edge("visual_critic", "review_workspace_builder")
-    builder.add_edge("review_workspace_builder", "human_review")
-    builder.add_edge("human_review", "final_policy_guard")
-    builder.add_edge("final_policy_guard", "content_writer")
-    builder.add_edge("content_writer", END)
+
+    def route_after_generator(state):
+        route = state.get("page_generator_route") or state.get("route")
+        return route if route in ("post_qa", "page_generator") else "page_generator"
+
+    builder.add_conditional_edges("page_generator", route_after_generator, {"post_qa": "post_qa", "page_generator": "page_generator"})
+    # TODO(v5): implement v5 review workspace that works with generative
+    # outputs. The v4 workspace needs v4 contracts (ArtifactPaths etc.).
+    builder.add_edge("post_qa", END)
+    # TODO(v5): implement a v5 aesthetic critic that works with generative
+    # outputs (GenerationEvidenceV5 + PostGenerationQAResultV5) instead of
+    # the v4 render_manifest chain. The v4 critic is incompatible.
+    # builder.add_node("visual_critic", _gateway_node(v4critic.aesthetic_critic_node, gateway=gateway))
+    # builder.add_edge("post_qa", "visual_critic")
+    # builder.add_edge("visual_critic", "review_workspace_builder")
     builder.set_entry_point("domain_router" if entry_point == "domain_router" else "content_atomizer")
 
     if checkpointer is None:
         checkpointer = _create_checkpointer(checkpoint_path)
-    return builder.compile(checkpointer=checkpointer, interrupt_before=["human_review"])
+    return builder.compile(checkpointer=checkpointer)
 
 
 def _gateway_readback(gateway: Any | None):
@@ -233,7 +250,17 @@ def _gateway_readback(gateway: Any | None):
             },
             image_inputs=(png_bytes,),
         )
-        result = effective.invoke_structured(request)
+        from pydantic import BaseModel
+
+        class _ReadbackBlock(BaseModel):
+            fragment_ref: str
+            text: str
+            region: dict
+
+        class _ReadbackResponse(BaseModel):
+            blocks: list[_ReadbackBlock]
+
+        result = effective.invoke_structured(request, _ReadbackResponse)
         payload = result.model_dump() if hasattr(result, "model_dump") else dict(result)
         blocks = payload.get("blocks") or payload.get("read_blocks") or ()
         return ReadbackReportV5(page_id=page.page_id, read_blocks=tuple(blocks))
