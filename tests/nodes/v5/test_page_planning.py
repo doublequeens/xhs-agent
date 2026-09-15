@@ -158,24 +158,29 @@ def test_missing_fragment_routes_back_with_issues():
 
 
 def test_sparse_page_volume_violation_is_reported():
-    # A "low" page with 6 fragments exceeds the 1..5 bound.
-    atoms = _atom_set((f"第{c}步的完整说明文字，保证合并页字符量触发密度上界检查用例。" for c in "一二三四五六七八九十甲乙丙丁"))
-    draft = _valid_draft(atoms, _model_for(atoms))
+    """A page with only 1 fragment and ~8 chars is genuinely too sparse."""
+    atoms = _atom_set((f"第{c}步的完整说明文字，用于密度校验。" for c in "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌"))
+    model = _model_for(atoms)
+    draft = _valid_draft(atoms, model)
     pages = list(draft.pages)
-    merged = pages[0].model_dump(mode="python")
-    merged["fragment_refs"] = sum(
-        (tuple(page.fragment_refs) for page in pages[:3]), ()
-    )
-    merged["narrative_role"] = "合并阶段"
-    merged["beat_ref"] = "beat-merged"
-    remaining = [page.model_dump(mode="python") for page in pages[3:]]
-    rebuilt = [merged] + remaining
+    # Make page-1 carry only 1 fragment with very few characters.
+    first = pages[0].model_dump(mode="python", exclude={"canonical_sha256"})
+    first["fragment_refs"] = (first["fragment_refs"][0],)
+    first["visual_priority"] = first["fragment_refs"]
+    rebuilt = [first] + [p.model_dump(mode="python", exclude={"canonical_sha256"}) for p in pages[1:]]
+    # Also shrink the atom text on that page to be truly sparse.
     for sequence, payload in enumerate(rebuilt, start=1):
         payload["sequence"] = sequence
         payload["page_id"] = f"page-{sequence}"
         rebuilt[sequence - 1] = type(pages[0])(**payload)
-    pages = rebuilt
-    gateway = FakeGateway(PageBriefSetDraftV5(pages=tuple(pages)))
+    gateway = FakeGateway(PageBriefSetDraftV5(pages=tuple(rebuilt)))
+
+    result = page_planning_node(_state(atoms), gateway=gateway)
+
+    codes = {issue["code"] for issue in result["v5_page_planning_issues"]}
+    # The page with 1 fragment is below the "low" minimum of 2.
+    assert "PAGE_TOO_SPARSE" in codes
+    assert result["page_planning_route"] == "page_planning"
 
     result = page_planning_node(_state(atoms), gateway=gateway)
 
