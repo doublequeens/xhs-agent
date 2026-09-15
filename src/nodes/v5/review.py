@@ -138,11 +138,17 @@ def build_v5_attestation(
     attestation_dir.mkdir(parents=True, exist_ok=True)
 
     records = []
-    for page, evidence in zip(page_set.pages, evidences, strict=False):
+    for index, page in enumerate(page_set.pages):
+        evidence = evidences[index] if index < len(evidences) else None
         png = pages_png.get(page.page_id, b"")
         record_payload = {
             "page_id": page.page_id,
-            "evidence": evidence.model_dump(mode="json") if hasattr(evidence, "model_dump") else dict(evidence),
+            "evidence": (
+                evidence.model_dump(mode="json")
+                if evidence is not None and hasattr(evidence, "model_dump")
+                else dict(evidence) if evidence is not None
+                else None
+            ),
             "repaints": [],
             "final_png_sha256": _sha256(png),
             "verified_text_pass": any(

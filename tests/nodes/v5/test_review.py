@@ -60,7 +60,16 @@ def _state(tmp_path: Path):
              content_atom_set_sha256="a" * 64,
              page_brief_set_sha256=page_set.canonical_sha256),
     )
-    pngs = {p.page_id: b"\x89PNG-fake" for p in pages}
+    import io
+
+    from PIL import Image
+
+    def _png_bytes() -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (100, 140), (220, 200, 190)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    pngs = {p.page_id: _png_bytes() for p in pages}
     return {
         "run_id": "test-run-v5", "run_mode": "shadow",
         "candidate_id": "c1", "revision_id": "r1",
