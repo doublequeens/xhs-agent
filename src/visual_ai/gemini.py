@@ -80,6 +80,19 @@ def _validated_model(model: str) -> str:
     return model
 
 
+def _validated_authoring_model(model: str) -> str:
+    """Structured text calls accept any non-empty Gemini model name.
+
+    Run 2026-09-22T1637: the image model could not produce placement-valid
+    pagination, so the structured path splits onto GEMINI_AUTHORING_MODEL
+    (e.g. gemini-flash-latest). Image generation keeps the strict visual
+    model contract via _validated_model.
+    """
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty string")
+    return model
+
+
 def _top_level_json_objects(raw_response: str) -> list[str]:
     objects: list[str] = []
     start: int | None = None
@@ -185,7 +198,7 @@ def _response_text(response: Any) -> str:
 class GeminiStructuredVisualModel:
     def __init__(self, *, client: Any, model: str) -> None:
         self.client = client
-        self.model = _validated_model(model)
+        self.model = _validated_authoring_model(model)
 
     def generate_json(
         self,
@@ -239,20 +252,31 @@ class GeminiStructuredVisualModel:
 def _request_aspect_ratio(request: ImageGenerationRequest) -> str:
     if request.width <= 0 or request.height <= 0:
         raise ValueError("image dimensions must be positive")
-    divisor = gcd(request.width, request.height)
-    ratio = f"{request.width // divisor}:{request.height // divisor}"
+    if request.aspect_ratio is None:
+        divisor = gcd(request.width, request.height)
+        ratio = f"{request.width // divisor}:{request.height // divisor}"
+    else:
+        ratio = request.aspect_ratio
     if ratio not in _SUPPORTED_ASPECT_RATIOS:
         raise ValueError(f"unsupported Gemini image aspect ratio: {ratio}")
     return ratio
 
 
+# Native output dimensions for Gemini 3.1 Flash Image. See the official
+# image-generation documentation's aspect-ratio/output-resolution table.
+_NATIVE_1K = {
+    "1:1": (1024, 1024), "2:3": (848, 1264), "3:2": (1264, 848),
+    "3:4": (896, 1200), "4:3": (1200, 896), "9:16": (768, 1376),
+    "16:9": (1376, 768), "21:9": (1584, 672),
+}
+
+
 def _request_image_size(request: ImageGenerationRequest) -> str:
-    longest_edge = max(request.width, request.height)
-    if longest_edge > 4096:
-        raise ValueError("Gemini image dimensions cannot exceed 4K")
-    # Cap at 1K: 2K/4K generation is too resource-intensive for carousel asset
-    # generation, and the renderer scales the asset to the page box regardless.
-    return "1K"
+    width, height = _NATIVE_1K[_request_aspect_ratio(request)]
+    for label, scale in (("1K", 1), ("2K", 2), ("4K", 4)):
+        if width * scale >= request.width and height * scale >= request.height:
+            return label
+    raise ValueError("Gemini image dimensions exceed native 4K output")
 
 
 def _generation_prompt(request: ImageGenerationRequest) -> str:
@@ -367,7 +391,7 @@ class GeminiImageGenerationProvider:
         # interactions API rejects generation_config.response_modalities with a
         # 400 invalid_request). Pass aspect_ratio + image_size via image_config
         # so the output matches the directive orientation at the configured
-        # (1K) size. Retry transient overload/rate-limit errors.
+        # native size. Retry transient overload/rate-limit errors.
         config = types.GenerateContentConfig(
             response_modalities=["IMAGE"],
             image_config=types.ImageConfig(

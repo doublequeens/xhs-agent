@@ -156,9 +156,11 @@ def _text_call(config: ProviderConfig, request: InvocationRequest) -> tuple[str,
                 return ProviderFailure(False, "request", "INVALID_SCHEMA_GUIDANCE")
         contents: list[Any] = [prompt, *_image_inputs(request)]
         sdk_config = types.GenerateContentConfig(response_modalities=["TEXT"])
-        # Exactly one provider call in this child attempt.
+        # Exactly one provider call in this child attempt. Structured text
+        # calls use the split authoring model (run 2026-09-22T1637); image
+        # generation keeps config.model.
         response = client.models.generate_content(
-            model=config.model,
+            model=config.text_model or config.model,
             contents=contents,
             config=sdk_config,
         )
@@ -257,7 +259,7 @@ def execute(config: ProviderConfig, request: InvocationRequest) -> dict[str, Any
         "provider_request_id": provider_request_id,
         "token_usage": token_usage,
         "provider": config.provider,
-        "model": config.model,
+        "model": config.text_model or config.model,
     }
 
 

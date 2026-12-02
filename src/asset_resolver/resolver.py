@@ -60,6 +60,13 @@ def _safe_component(value: str) -> str:
     return sanitized or "asset"
 
 
+def _search_asset_leaf(directive_id: str, asset_id: str, sha256: str, extension: str) -> str:
+    # The full raw identities are bound by asset_id; a short readable prefix
+    # must not make a valid directive exceed the filesystem component limit.
+    prefix = _safe_component(directive_id)[:64]
+    return f"{prefix}-{_safe_component(asset_id)}-{sha256[:16]}{extension}"
+
+
 def _path_relative_to(path: Path, root: Path) -> tuple[str, ...]:
     """Return safe lexical parts; actual access is performed with a dirfd."""
 
@@ -441,7 +448,7 @@ def _directive_search_query(directive: AssetDirective) -> str:
 
 
 def _generation_request(
-    directive: AssetDirective, *, width: int, height: int
+    directive: AssetDirective, *, width: int, height: int, aspect_ratio: str | None = None
 ) -> ImageGenerationRequest:
     prompt = directive.query_or_prompt or directive.role.replace("_", " ")
     encoded = prompt.encode("utf-8")
@@ -451,6 +458,7 @@ def _generation_request(
         width=width,
         height=height,
         prompt_sha256=hashlib.sha256(encoded).hexdigest(),
+        aspect_ratio=aspect_ratio,
     )
 
 
@@ -590,11 +598,15 @@ def _resolve_via_search(
         raise AssetResolutionError("downloaded raster fails directive dimensions/orientation")
 
     sha256 = hashlib.sha256(normalized).hexdigest()
-    asset_id = f"{selected.provider}-{selected.provider_asset_id}"
-    leaf = (
-        f"{_safe_component(directive.directive_id)}-"
-        f"{_safe_component(asset_id)}-{sha256[:16]}{extension}"
-    )
+    # A provider photo can satisfy several directives. The manifest identifies
+    # each usage, while provenance retains the external resource identity.
+    binding = json.dumps(
+        (selected.provider, selected.provider_asset_id, directive.directive_id),
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    binding_sha256 = hashlib.sha256(binding).hexdigest()
+    asset_id = f"{selected.provider}-binding-{binding_sha256}"
+    leaf = _search_asset_leaf(directive.directive_id, asset_id, sha256, extension)
     relative_parts = ("search", leaf)
     _publish_bytes(
         transaction_lease,
@@ -699,10 +711,15 @@ def _resolve_via_generation(
         raise AssetResolutionError("generation staging directory could not be created") from error
     primary: BaseException | None = None
     try:
+        orientation = directive.orientation
+        if orientation == "any":
+            orientation = ("portrait" if directive.min_width < directive.min_height
+                           else "landscape" if directive.min_width > directive.min_height
+                           else "square")
+        ratio = {"portrait": "3:4", "landscape": "4:3", "square": "1:1"}[orientation]
         request = _generation_request(
-            directive,
-            width=directive.min_width,
-            height=directive.min_height,
+            directive, width=directive.min_width, height=directive.min_height,
+            aspect_ratio=ratio,
         )
         try:
             generated = generation_provider.generate(request, staging_path)
@@ -732,6 +749,9 @@ def _resolve_via_generation(
                 "generated provider response hash does not match staging bytes"
             )
         normalized, extension, raster_width, raster_height = _decode_raster(staged.raw)
+        if (raster_width < directive.min_width or raster_height < directive.min_height
+            or (directive.orientation != "any" and _pixel_orientation_local(raster_width, raster_height) != directive.orientation)):
+            raise AssetResolutionError("generated raster fails directive dimensions/orientation")
         sha256 = hashlib.sha256(normalized).hexdigest()
         final_parts = (
             "generated",

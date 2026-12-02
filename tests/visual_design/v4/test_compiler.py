@@ -1259,7 +1259,11 @@ def test_rehashed_reserved_comparison_boxes_cannot_hide_behind_painted_bounds() 
         compiled.compiler_provenance,
         region_geometry_evidence=regions,
     )
-    with pytest.raises(ValueError, match="overlap|reserved box"):
+    # Run 2026-09-22 note: the comparison-grid support lane-gap fix shifted
+    # region geometry, so the tampered right region now also trips the
+    # bound-region check before the overlap check. Both rejections prove the
+    # same invariant: forged boxes cannot hide behind painted bounds.
+    with pytest.raises(ValueError, match="overlap|reserved box|exceeds bound region"):
         _rehash_page(
             compiled,
             scene=tampered_scene,
@@ -1293,3 +1297,433 @@ def test_all_grammars_compile_normal_asset_and_text_paths_with_opaque_bindings(
         evidence = compiled.compiler_provenance.asset_binding_evidence[placement.directive_id]
         assert evidence.asset_ref == image.asset_ref
         assert evidence.region_id == region_id
+
+
+def test_promoted_display_anchor_falls_back_to_body_when_unfittable() -> None:
+    """Run 2026-09-21T1328 (page_8): all-paragraph pages promote their first
+    placement to display typography (run 47 anchor rule), but a long closing
+    CTA (58 chars) can never fit a display ladder — the promotion killed the
+    whole page as DENSITY_EXCEEDED and exhausted the revision budget. The
+    promotion is a visual-anchor decision only: when the promoted fragment's
+    intrinsic role is body-class, fall back to body typography instead of
+    failing the page."""
+    program, inputs = _inputs(
+        text="截图保存这张三步卡，下次起床看到压痕，直接按步骤执行，五分钟平复再上底妆，通勤不慌张。",
+        semantic_role="paragraph",
+    )
+    # Direct unit test on fit_text with page_8's narrow-region geometry:
+    # display ladder cannot fit the CTA, body ladder can.
+    from src.visual_design.v4.compiler import CompilerContextV4
+    from src.visual_design.v4.tokens import get_family_tokens
+
+    fragments = {
+        fragment.fragment_id: fragment
+        for fragment in inputs.semantic_content_model.fragments
+    }
+    context = CompilerContextV4(
+        program=program,
+        inputs=inputs,
+        tokens=get_family_tokens(program.template_family),
+        fragments=fragments,
+        assets_by_directive={},
+        directives_by_id={},
+        used_boxes=[],
+        text_measurement_evidence={},
+        asset_binding_evidence={},
+        region_geometry_evidence={},
+        element_region_bindings={},
+        icon_by_fragment_ref={},
+    )
+    ref = program.fragment_placements[0].fragment_ref
+    assert fragments[ref].semantic_role == "paragraph"
+
+    # Promoted anchor (all-paragraph page) in a narrow region: the display
+    # ladder cannot fit, body typography must rescue instead of raising.
+    size, measurement = context.fit_text(
+        ref, width=300.0, max_height=200.0, region_id="headline"
+    )
+    assert size <= 40
+    assert measurement.height_px <= 200.0
+
+
+def test_genuinely_oversized_text_still_fails_at_body_floor() -> None:
+    program, inputs = _inputs(text="非常长的文字" * 300, min_body_font_px=24, semantic_role="paragraph")
+    with pytest.raises(LayoutCompilationError) as exc:
+        compile_layout(program, inputs)
+    assert exc.value.code == "DENSITY_EXCEEDED"
+
+
+def test_intrinsic_display_fragment_never_falls_back_to_body() -> None:
+    """The fallback exists only for the all-paragraph PROMOTION; a genuine
+    display fragment (title/heading/cover) that cannot fit must still fail
+    closed — display typography is the contract, not a preference."""
+    import pytest as _pytest
+    from src.visual_design.v4.compiler import CompilerContextV4, LayoutCompilationError
+    from src.visual_design.v4.tokens import get_family_tokens
+
+    program, inputs = _inputs(semantic_role="heading")
+    fragments = {
+        fragment.fragment_id: fragment
+        for fragment in inputs.semantic_content_model.fragments
+    }
+    context = CompilerContextV4(
+        program=program,
+        inputs=inputs,
+        tokens=get_family_tokens(program.template_family),
+        fragments=fragments,
+        assets_by_directive={},
+        directives_by_id={},
+        used_boxes=[],
+        text_measurement_evidence={},
+        asset_binding_evidence={},
+        region_geometry_evidence={},
+        element_region_bindings={},
+        icon_by_fragment_ref={},
+    )
+    ref = program.fragment_placements[0].fragment_ref
+    assert fragments[ref].semantic_role == "heading"
+
+    long_heading = "这是一个非常长的标题" * 12
+    patched = fragments[ref].model_copy(update={"exact_text": long_heading})
+    context.fragments[ref] = patched
+
+    with _pytest.raises(LayoutCompilationError) as exc:
+        context.fit_text(ref, width=300.0, max_height=120.0, region_id="hero")
+    assert exc.value.code == "DENSITY_EXCEEDED"
+
+
+def test_editorial_hero_accent_stack_stays_inside_registered_region() -> None:
+    """Run 2026-09-22T0226 (page_3): round-robin placed two body fragments
+    into editorial_hero's accent lane, but the accent region was registered
+    at single-slot height while the stack occupied len(accent) x slot — the
+    second element landed entirely below its bound region and the compiled
+    page failed validation, making the page unplaceable in every grammar."""
+    from src.schemas.v4.direction import (
+        CarouselNarrativeV4,
+        NarrativeBeatV4,
+        PageBriefV4,
+    )
+    from src.schemas.v4.semantic import SemanticContentModelV4, SemanticFragmentV4
+    from src.nodes.v4.composition import build_layout_program
+    from src.visual_design.v4.compiler import LayoutCompilerInputsV4, compile_layout
+
+    body_text = "这是一段简短的说明文字"
+    atoms = []
+    for index in range(6):
+        atom_payload = {
+            "atom_id": f"atom-{index}",
+            "source_unit_id": f"unit-{index}",
+            "source_projection_sha256": "1" * 64,
+            "source_field": "content",
+            "raw_start": 0,
+            "raw_end": len(body_text),
+            "raw_slice_sha256": "2" * 64,
+            "text": body_text,
+            "role": "paragraph",
+        }
+        atoms.append(
+            ContentAtomV4(**atom_payload, sha256=canonical_sha256_v4(atom_payload))
+        )
+    atom_payload = {"projection_sha256": "1" * 64, "atoms": tuple(atoms)}
+    atom_set = ContentAtomSetV4(
+        **atom_payload, canonical_sha256=canonical_sha256_v4(atom_payload)
+    )
+
+    fragments = tuple(
+        SemanticFragmentV4(
+            fragment_id=f"fragment-{index}",
+            source_atom_id=f"atom-{index}",
+            start=0,
+            end=len(body_text),
+            exact_text=body_text,
+            semantic_role="paragraph",
+            sequence_index=index,
+        )
+        for index in range(6)
+    )
+    semantic_payload = {
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+        "fragments": fragments,
+        "groups": (),
+    }
+    semantic = SemanticContentModelV4(
+        **semantic_payload, canonical_sha256=canonical_sha256_v4(semantic_payload)
+    )
+
+    refs = tuple(f"fragment-{index}" for index in range(6))
+    page_payload = {
+        "page_id": "page-accent",
+        "sequence": 1,
+        "narrative_role": "说明",
+        "beat_ref": "beat-accent",
+        "fragment_refs": refs,
+        "visual_priority": (refs[0],),
+        "density_budget": "high",
+        "preferred_compositions": ("editorial_hero",),
+        "forbidden_patterns": (),
+        "asset_directives": (),
+        "continuity_with_previous": "none",
+    }
+    page = PageBriefV4(**page_payload, canonical_sha256=canonical_sha256_v4(page_payload))
+
+    beat = NarrativeBeatV4(
+        beat_id="beat-accent",
+        sequence=1,
+        task_kind="context",
+        fragment_refs=refs,
+        task="accent stack test",
+    )
+    filler_beats = tuple(
+        NarrativeBeatV4(
+            beat_id=f"beat-filler-{index}",
+            sequence=index + 2,
+            task_kind="context",
+            fragment_refs=("fragment-0",),
+            task="filler",
+        ).model_dump(mode="python")
+        for index in range(4)
+    )
+    narrative_payload = {
+        "template_family": "pink_red",
+        "page_count": 5,
+        "beats": (beat.model_dump(mode="python"), *filler_beats),
+        "density_curve": ("high", "medium", "high", "medium", "high"),
+        "variation_strategy": "v",
+        "continuity_strategy": "c",
+        "art_direction": "a",
+    }
+    narrative = CarouselNarrativeV4(
+        **narrative_payload, canonical_sha256=canonical_sha256_v4(narrative_payload)
+    )
+
+    direction_plan = _direction_plan_for(page, semantic, atom_set, narrative, "pink_red")
+    program = build_layout_program(
+        page, "editorial_hero", family="pink_red", narrative=direction_plan.narrative, fallback_placement=True
+    )
+    accent_refs = [p for p in program.fragment_placements if p.region_id == "accent"]
+    assert len(accent_refs) >= 2, "fixture must stack two fragments in the accent lane"
+
+    compiled = compile_layout(
+        program,
+        LayoutCompilerInputsV4(
+            page_brief=page,
+            semantic_content_model=semantic,
+            content_atom_set=atom_set,
+            asset_manifest=AssetManifest(items=()),
+            candidate_id="candidate-a",
+            revision=1,
+            run_id="run-a",
+            visual_direction_plan=direction_plan,
+        ),
+    )
+    assert compiled.scene.elements
+
+
+def test_note_first_placement_still_promotes_to_display_anchor():
+    """Run 2026-09-23T0248 (page-8/9): the note/caption branch of
+    role_for_fragment returned before the all-body promotion, so a page
+    whose first placement was note-class had NO measurable heading and the
+    Q2 heading-hierarchy invariant failed the whole run. The promotion (a
+    visual anchor decision only) must fire for ANY first placement when the
+    page carries no title/cover/heading fragment."""
+    from src.schemas.v4.direction import (
+        CarouselNarrativeV4,
+        NarrativeBeatV4,
+        PageBriefV4,
+    )
+    from src.schemas.v4.semantic import SemanticContentModelV4, SemanticFragmentV4
+    from src.schemas.v4.content import ContentAtomSetV4, ContentAtomV4, canonical_sha256_v4
+    from src.nodes.v4.composition import build_layout_program
+    from src.visual_design.v4.compiler import LayoutCompilerInputsV4, compile_layout
+    from tests.visual_design.v4.test_compiler import _direction_plan_for as plan_for
+
+    texts = ("本页内容仅作一般生活方式分享。", "正文说明一", "正文说明二")
+    semantic_roles = ("note", "paragraph", "paragraph")
+    atoms = []
+    for index in range(3):
+        payload = {
+            "atom_id": f"atom-{index}",
+            "source_unit_id": f"unit-{index}",
+            "source_projection_sha256": "1" * 64,
+            "source_field": "content",
+            "raw_start": 0,
+            "raw_end": len(texts[index]),
+            "raw_slice_sha256": "2" * 64,
+            "text": texts[index],
+            "role": "paragraph",
+        }
+        atoms.append(ContentAtomV4(**payload, sha256=canonical_sha256_v4(payload)))
+    atom_payload = {"projection_sha256": "1" * 64, "atoms": tuple(atoms)}
+    atom_set = ContentAtomSetV4(**atom_payload, canonical_sha256=canonical_sha256_v4(atom_payload))
+    fragments = tuple(
+        SemanticFragmentV4(
+            fragment_id=f"fragment-{index}",
+            source_atom_id=f"atom-{index}",
+            start=0,
+            end=len(texts[index]),
+            exact_text=texts[index],
+            semantic_role=semantic_roles[index],
+            sequence_index=index,
+        )
+        for index in range(3)
+    )
+    semantic_payload = {
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+        "fragments": fragments,
+        "groups": (),
+    }
+    semantic = SemanticContentModelV4(
+        **semantic_payload, canonical_sha256=canonical_sha256_v4(semantic_payload)
+    )
+
+    refs = tuple(f"fragment-{index}" for index in range(3))
+    page_payload = {
+        "page_id": "page-note",
+        "sequence": 1,
+        "narrative_role": "说明",
+        "beat_ref": "beat-note",
+        "fragment_refs": refs,
+        "visual_priority": (refs[1],),
+        "density_budget": "medium",
+        "preferred_compositions": ("editorial_hero",),
+        "forbidden_patterns": (),
+        "asset_directives": (),
+        "continuity_with_previous": "none",
+    }
+    page = PageBriefV4(**page_payload, canonical_sha256=canonical_sha256_v4(page_payload))
+    beat = NarrativeBeatV4(
+        beat_id="beat-note", sequence=1, task_kind="context",
+        fragment_refs=refs, task="note first",
+    )
+    filler = tuple(
+        NarrativeBeatV4(
+            beat_id=f"beat-n-{index}", sequence=index + 2, task_kind="context",
+            fragment_refs=("fragment-1",), task="f",
+        ).model_dump(mode="python")
+        for index in range(4)
+    )
+    narrative_payload = {
+        "template_family": "pink_red",
+        "page_count": 5,
+        "beats": (beat.model_dump(mode="python"), *filler),
+        "density_curve": ("medium",) * 5,
+        "variation_strategy": "v",
+        "continuity_strategy": "c",
+        "art_direction": "a",
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+    }
+    narrative_payload.pop("canonical_sha256", None)
+    narrative = CarouselNarrativeV4(
+        **narrative_payload, canonical_sha256=canonical_sha256_v4(narrative_payload)
+    )
+
+    fragment_roles = {f.fragment_id: f.semantic_role for f in semantic.fragments}
+    program = build_layout_program(
+        page, "editorial_hero", family="pink_red",
+        narrative=narrative, fragment_roles=fragment_roles,
+    )
+    assert program.fragment_placements[0].fragment_ref == "fragment-0"
+
+    compiled = compile_layout(
+        program,
+        LayoutCompilerInputsV4(
+            page_brief=page,
+            semantic_content_model=semantic,
+            content_atom_set=atom_set,
+            asset_manifest=AssetManifest(items=()),
+            candidate_id="candidate-a",
+            revision=1,
+            run_id="run-a",
+            visual_direction_plan=plan_for(page, semantic, atom_set, narrative, "pink_red"),
+        ),
+    )
+    first = next(
+        element for element in compiled.scene.elements
+        if element.kind == "text" and element.content_ref == "fragment-0"
+    )
+    assert first.style.font_role in {"display", "heading"}
+
+
+def test_editorial_hero_single_support_text_caps_reservation_height():
+    """Run 2026-09-23T1016 (page-001/009): one short support fragment
+    reserved the ENTIRE 686px support lane (880x670 element box), tripping
+    LARGEST_TEXT_BLOCK_RATIO at 0.501 vs 0.46. The text element's box caps
+    at 300px — the region registration stays authoritative; only the
+    element reservation shrinks to what text can occupy."""
+    from src.schemas.v4.direction import (
+        CarouselNarrativeV4,
+        NarrativeBeatV4,
+        PageBriefV4,
+    )
+    from src.schemas.v4.semantic import SemanticContentModelV4, SemanticFragmentV4
+    from src.schemas.v4.content import ContentAtomSetV4, ContentAtomV4, canonical_sha256_v4
+    from src.nodes.v4.composition import build_layout_program
+    from tests.visual_design.v4.test_compiler import _direction_plan_for as plan_for
+
+    texts = ("标题锚点", "一句简短的支持文案，说明本页要点。", "第二句正文说明文字。")
+    roles = ("title", "paragraph", "paragraph")
+    atoms = []
+    for index in range(3):
+        payload = {
+            "atom_id": f"atom-{index}", "source_unit_id": f"unit-{index}",
+            "source_projection_sha256": "1" * 64, "source_field": "content",
+            "raw_start": 0, "raw_end": len(texts[index]), "raw_slice_sha256": "2" * 64,
+            "text": texts[index], "role": roles[index],
+        }
+        atoms.append(ContentAtomV4(**payload, sha256=canonical_sha256_v4(payload)))
+    atom_payload = {"projection_sha256": "1" * 64, "atoms": tuple(atoms)}
+    atom_set = ContentAtomSetV4(**atom_payload, canonical_sha256=canonical_sha256_v4(atom_payload))
+    fragments = tuple(
+        SemanticFragmentV4(
+            fragment_id=f"fragment-{index}", source_atom_id=f"atom-{index}",
+            start=0, end=len(texts[index]), exact_text=texts[index],
+            semantic_role=roles[index], sequence_index=index,
+        )
+        for index in range(3)
+    )
+    semantic_payload = {"content_atom_set_sha256": atom_set.canonical_sha256, "fragments": fragments, "groups": ()}
+    semantic = SemanticContentModelV4(**semantic_payload, canonical_sha256=canonical_sha256_v4(semantic_payload))
+
+    refs = ("fragment-0", "fragment-1", "fragment-2")
+    page_payload = {
+        "page_id": "page-cap", "sequence": 1, "narrative_role": "r",
+        "beat_ref": "beat-cap", "fragment_refs": refs, "visual_priority": (refs[0],),
+        "density_budget": "medium", "preferred_compositions": ("editorial_hero",),
+        "forbidden_patterns": (), "asset_directives": (), "continuity_with_previous": "none",
+    }
+    page = PageBriefV4(**page_payload, canonical_sha256=canonical_sha256_v4(page_payload))
+    beat = NarrativeBeatV4(beat_id="beat-cap", sequence=1, task_kind="context", fragment_refs=refs, task="t")
+    filler = tuple(
+        NarrativeBeatV4(beat_id=f"beat-p-{i}", sequence=i + 2, task_kind="context",
+                        fragment_refs=("fragment-0",), task="f").model_dump(mode="python")
+        for i in range(4)
+    )
+    narrative_payload = {
+        "template_family": "pink_red", "page_count": 5,
+        "beats": (beat.model_dump(mode="python"), *filler),
+        "density_curve": ("medium",) * 5, "variation_strategy": "v",
+        "continuity_strategy": "c", "art_direction": "a",
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+    }
+    narrative_payload.pop("canonical_sha256", None)
+    narrative = CarouselNarrativeV4(**narrative_payload, canonical_sha256=canonical_sha256_v4(narrative_payload))
+
+    fragment_roles = {f.fragment_id: f.semantic_role for f in semantic.fragments}
+    program = build_layout_program(page, "editorial_hero", family="pink_red", narrative=narrative, fragment_roles=fragment_roles)
+    placements = {p.fragment_ref: p.region_id for p in program.fragment_placements}
+    support_ref = next(ref for ref, region in placements.items() if region == "support")
+    assert support_ref in {"fragment-1", "fragment-2"}, placements
+
+    compiled = compile_layout(
+        program,
+        LayoutCompilerInputsV4(
+            page_brief=page, semantic_content_model=semantic, content_atom_set=atom_set,
+            asset_manifest=AssetManifest(items=()), candidate_id="candidate-a", revision=1,
+            run_id="run-a", visual_direction_plan=plan_for(page, semantic, atom_set, narrative, "pink_red"),
+        ),
+    )
+    support_element = next(
+        element for element in compiled.scene.elements
+        if element.kind == "text" and element.content_ref == support_ref
+    )
+    assert support_element.box.height <= 300.0, support_element.box.height

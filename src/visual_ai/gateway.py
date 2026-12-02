@@ -312,6 +312,7 @@ def request_fingerprint(
     content = {
         "provider": provider_config.provider,
         "model": provider_config.model,
+        "text_model": provider_config.text_model,
         "operation_kind": request.operation_kind,
         "payload": _safe_fingerprint_value(request.payload),
         "image_inputs": [
@@ -523,7 +524,7 @@ class VisualLLMGateway:
         self.worker = worker if worker is not None else V4Worker()
         self.ledger = ledger
         self.provider_config = provider_config
-        self.default_policy = default_policy or InvocationPolicy(deadline_seconds=90.0)
+        self.default_policy = default_policy or InvocationPolicy(deadline_seconds=180.0)
         self.sleep = sleep
         self.jitter = jitter or (lambda _attempt: random.random())
         self.monotonic = monotonic

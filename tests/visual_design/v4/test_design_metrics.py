@@ -480,3 +480,25 @@ def test_policy_rehash_is_detected() -> None:
     stale = policy.model_copy(update={"whitespace_min": 0.01})
     with pytest.raises(ValueError):
         stale.validate_integrity()
+
+
+
+def test_resolver_grades_all_roles_at_the_uniform_q2_threshold():
+    """Run 2026-09-23T0323: the resolver used to grade display inks at 3.0
+    while Q2's canonical policy enforces a uniform 4.5 — soft_pink's
+    #EE5C5C display ink (3.189) passed the resolver and died as an
+    unfixable LOW_CONTRAST (layout repairs cannot change colors). The
+    resolver is the single color authority and now grades every role at
+    4.5, falling back to the accessibility ink below it."""
+    from src.visual_design.v4.design_metrics import _contrast
+    from src.visual_design.v4.tokens import FAMILY_TOKENS, resolve_semantic_colors_v4
+
+    display_ratio = _contrast("#EE5C5C", "#FFF9F8")
+    assert 3.0 <= display_ratio < 4.5
+
+    for family in FAMILY_TOKENS:
+        colors = resolve_semantic_colors_v4(FAMILY_TOKENS[family])
+        for role in ("body", "display", "caption"):
+            assert _contrast(colors[role], colors["background"]) >= 4.5, (
+                family, role, colors[role]
+            )

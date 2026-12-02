@@ -49,7 +49,7 @@ def r1_reflector_node(state: AgentState) -> AgentState:
         HumanMessage(content=human_prompt)
     ]
 
-    llm = get_model("deepseek")
+    llm = get_model(state.get("review_provider") or "deepseek")
     selected_narrative_plan = r1_input.content_candidate.narrative_plan
     r1_output: R1Output | None = None
     r1_output_json: dict | None = None

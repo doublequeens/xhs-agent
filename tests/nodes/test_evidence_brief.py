@@ -381,3 +381,265 @@ def test_evidence_brief_node_skips_malformed_results_and_keeps_valid_items():
     assert len(brief.items) == 1
     assert brief.items[0].claim == "第一句支持规律作息。"
     assert brief.items[0].summary == "第一句支持规律作息。\n第二句说明这是摘要片段。"
+
+
+class _StubTypesafe:
+    """Offline stand-in for the TypeSafe client used by evidence tests."""
+
+    def __init__(self, answers_by_call=None, exc_on_call=None):
+        self.answers_by_call = list(answers_by_call or [])
+        self.exc_on_call = exc_on_call
+        self.calls = []
+
+    def evaluate(self, state, questions):
+        self.calls.append({"state": state, "questions": questions})
+        if self.exc_on_call is not None and self.exc_on_call == len(self.calls):
+            from src.tools.typesafe_client import TypeSafeError
+
+            raise TypeSafeError("stub failure")
+        if not self.answers_by_call:
+            raise AssertionError("stub client got an unexpected extra call")
+        answers = self.answers_by_call.pop(0)
+        return answers(state, questions) if callable(answers) else answers
+
+
+def _results(count: int):
+    return [
+        {
+            "title": f"generic result {i}",
+            "url": f"https://www.who.int/sleep/{i}",
+            "content": f"第 {i} 条相邻话题的一般性描述，没有直接回答选题。",
+        }
+        for i in range(count)
+    ]
+
+
+def _medium_risk_state(topic="睡眠改善"):
+    return {
+        "domain_context": {"domain": "wellness", "profile_version": "wellness-v1"},
+        "content_policy": build_content_policy(
+            get_domain_profile("wellness"), risk_level="medium"
+        ),
+        "scores": [_score(topic_id="tp_001", topic=topic, angle_id="ag_001")],
+        "trends": [
+            _topic(topic_id="tp_001", topic=topic, content_intent="how_to", risk_level="medium")
+        ],
+    }
+
+
+def test_evidence_node_reranks_best_result_from_beyond_the_cap():
+    results = _results(5) + [
+        {
+            "title": "直接回答选题的最佳证据",
+            "url": "https://www.who.int/sleep/best",
+            "content": "世卫组织建议成年人保持规律作息并每晚睡 7 至 9 小时。",
+        }
+    ]
+
+    class FakeProvider:
+        def search(self, query, domains):
+            return results
+
+    stub = _StubTypesafe(
+        answers_by_call=[
+            {f"rel_{i}": {"type": "noul", "noul": 0.05} for i in range(5)}
+            | {"rel_5": {"type": "noul", "noul": 0.97}},
+            lambda state, questions: (
+                {"claim_0": {"type": "choice", "choice": "none", "confidence": 0.9}}
+            ),
+        ]
+    )
+
+    result = evidence_brief_node(
+        _medium_risk_state(),
+        provider_factory=lambda: FakeProvider(),
+        typesafe_client_factory=lambda: stub,
+    )
+
+    items = result["evidence_briefs"]["tp_001"].items
+    assert len(items) == 5
+    assert items[0].source_title == "直接回答选题的最佳证据"
+    rerank_state = stub.calls[0]["state"]
+    assert rerank_state["results"][5]["title"] == "直接回答选题的最佳证据"
+    assert "results[5]" in stub.calls[0]["questions"]["rel_5"]["instructions"]
+
+
+def test_evidence_node_rerank_failure_keeps_provider_order():
+    class FakeProvider:
+        def search(self, query, domains):
+            return _results(6)
+
+    stub = _StubTypesafe(
+        answers_by_call=[lambda state, questions: (_ for _ in ()).throw(
+            __import__("src.tools.typesafe_client", fromlist=["TypeSafeError"]).TypeSafeError("down")
+        )]
+    )
+
+    result = evidence_brief_node(
+        _medium_risk_state(),
+        provider_factory=lambda: FakeProvider(),
+        typesafe_client_factory=lambda: stub,
+    )
+
+    items = result["evidence_briefs"]["tp_001"].items
+    assert [item.source_title for item in items] == [
+        f"generic result {i}" for i in range(5)
+    ]
+
+
+def test_evidence_node_rerank_keeps_provider_order_on_ties():
+    class FakeProvider:
+        def search(self, query, domains):
+            return _results(6)
+
+    stub = _StubTypesafe(
+        answers_by_call=[
+            {f"rel_{i}": {"type": "noul", "noul": 0.5} for i in range(6)},
+            lambda state, questions: (
+                {"claim_0": {"type": "choice", "choice": "none", "confidence": 0.9}}
+            ),
+        ]
+    )
+
+    result = evidence_brief_node(
+        _medium_risk_state(),
+        provider_factory=lambda: FakeProvider(),
+        typesafe_client_factory=lambda: stub,
+    )
+
+    items = result["evidence_briefs"]["tp_001"].items
+    assert [item.source_title for item in items] == [
+        f"generic result {i}" for i in range(5)
+    ]
+
+
+def test_evidence_node_selects_claim_sentence_over_first_sentence():
+    content = "本页面最后更新于2024年3月。长期睡眠不足与皮肤屏障功能下降、经皮水分流失增加相关。"
+
+    class FakeProvider:
+        def search(self, query, domains):
+            return [
+                {
+                    "title": "WHO sleep guidance",
+                    "url": "https://www.who.int/sleep",
+                    "content": content,
+                }
+            ]
+
+    stub = _StubTypesafe(
+        answers_by_call=[
+            lambda state, questions: {
+                "claim_0": {
+                    "type": "choice",
+                    "choice": "s1",
+                    "probabilities": {"s1": 0.85},
+                    "confidence": 0.85,
+                }
+            }
+        ]
+    )
+
+    result = evidence_brief_node(
+        _medium_risk_state(),
+        provider_factory=lambda: FakeProvider(),
+        typesafe_client_factory=lambda: stub,
+    )
+
+    item = result["evidence_briefs"]["tp_001"].items[0]
+    assert item.claim == "长期睡眠不足与皮肤屏障功能下降、经皮水分流失增加相关。"
+    claim_state = stub.calls[0]["state"]
+    assert claim_state["items"][0]["sentences"][1].startswith("长期睡眠不足")
+
+
+def test_evidence_node_claim_none_choice_keeps_heuristic():
+    content = "订阅我们的每周简报。保持规律作息有助于建立更稳定的睡眠习惯。"
+
+    class FakeProvider:
+        def search(self, query, domains):
+            return [
+                {
+                    "title": "WHO sleep guidance",
+                    "url": "https://www.who.int/sleep",
+                    "content": content,
+                }
+            ]
+
+    stub = _StubTypesafe(
+        answers_by_call=[
+            lambda state, questions: {
+                "claim_0": {"type": "choice", "choice": "none", "confidence": 0.99}
+            }
+        ]
+    )
+
+    result = evidence_brief_node(
+        _medium_risk_state(),
+        provider_factory=lambda: FakeProvider(),
+        typesafe_client_factory=lambda: stub,
+    )
+
+    item = result["evidence_briefs"]["tp_001"].items[0]
+    assert item.claim == "订阅我们的每周简报。保持规律作息有助于建立更稳定的睡眠习惯。"
+
+
+def test_evidence_node_claim_low_confidence_keeps_heuristic():
+    content = "订阅我们的每周简报。保持规律作息有助于建立更稳定的睡眠习惯。"
+
+    class FakeProvider:
+        def search(self, query, domains):
+            return [
+                {
+                    "title": "WHO sleep guidance",
+                    "url": "https://www.who.int/sleep",
+                    "content": content,
+                }
+            ]
+
+    stub = _StubTypesafe(
+        answers_by_call=[
+            lambda state, questions: {
+                "claim_0": {
+                    "type": "choice",
+                    "choice": "s1",
+                    "probabilities": {"s1": 0.55},
+                    "confidence": 0.55,
+                }
+            }
+        ]
+    )
+
+    result = evidence_brief_node(
+        _medium_risk_state(),
+        provider_factory=lambda: FakeProvider(),
+        typesafe_client_factory=lambda: stub,
+    )
+
+    item = result["evidence_briefs"]["tp_001"].items[0]
+    assert item.claim == "订阅我们的每周简报。保持规律作息有助于建立更稳定的睡眠习惯。"
+
+
+def test_evidence_node_claim_failure_keeps_heuristic():
+    class FakeProvider:
+        def search(self, query, domains):
+            return [
+                {
+                    "title": "WHO sleep guidance",
+                    "url": "https://www.who.int/sleep",
+                    "content": "订阅我们的每周简报。保持规律作息有助于建立更稳定的睡眠习惯。",
+                }
+            ]
+
+    from src.tools.typesafe_client import TypeSafeError
+
+    class FailingClient:
+        def evaluate(self, state, questions):
+            raise TypeSafeError("down")
+
+    result = evidence_brief_node(
+        _medium_risk_state(),
+        provider_factory=lambda: FakeProvider(),
+        typesafe_client_factory=lambda: FailingClient(),
+    )
+
+    item = result["evidence_briefs"]["tp_001"].items[0]
+    assert item.claim == "订阅我们的每周简报。保持规律作息有助于建立更稳定的睡眠习惯。"

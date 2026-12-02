@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
 from typing import Any
 
-from examples.memory_demo import make_content_id
-from memory.memory_manager import XHSMemoryManager, utc_now_iso
+from memory.memory_manager import XHSMemoryManager
 from memory.models import ContentRecord
 from src.domain.topic_metadata import get_topic_metadata
 from src.nodes.v4.final_guard import (
@@ -306,55 +306,55 @@ def content_writer_v4_node(
     *,
     database_factory: Callable[[], XHSMemoryManager] | None = None,
 ) -> dict[str, bool]:
-    """Persist one approved v4 record to structured and vector memory.
-
-    The structured write happens first so an unsuccessful vector write can be
-    compensated with the manager's existing deletion operation.  Both stores
-    are queried after the writes; a positive result is never returned without
-    confirmation from each store.
-    """
-
-    record = build_content_record_v4(
-        state,
-        content_id=make_content_id(),
-        created_at=utc_now_iso(),
-    )
-    database = (
-        database_factory()
-        if database_factory is not None
-        else XHSMemoryManager("data/xhs_memory.db")
-    )
+    """Persist and verify one deterministic approved subject in both stores."""
+    result = verify_v4_final_policy(state)
+    identity = result.inputs.artifact_paths.identity
+    subject = {"version": "v4-memory-subject-1", "run_id": identity.run_id,
+               "candidate_id": identity.candidate_id, "revision_id": identity.revision_id,
+               "final_policy_attestation_sha256": result.attestation.canonical_sha256}
+    record = build_content_record_v4(state, content_id="v4_" + canonical_sha256(subject),
+                                     created_at=result.decision.decided_at)
+    if record.metadata["final_policy_attestation"] != result.attestation.model_dump(mode="json"):
+        raise ValueError("verified subject changed while building record")
+    database = database_factory() if database_factory is not None else XHSMemoryManager("data/xhs_memory.db")
     database.init_db("memory/schema.sql")
+    database.save_generated_content_if_absent(record)
+    stored = database.get_content_by_id(record.content_id)
+    expected = asdict(record)
+    lifecycle = {"status", "reviewed_at", "published_at", "post_id", "url"}
+    if stored is None or any(stored.get(key) != value for key, value in expected.items() if key not in lifecycle):
+        raise RuntimeError("conflicting or unverifiable structured content")
+    def verify_vector() -> bool:
+        found = vector.collection.get(ids=[record.content_id], include=["documents", "metadatas"])
+        if not found["ids"]:
+            return False
+        if len(found["ids"]) != 1 or found["documents"][0] != record.embedding_text:
+            raise RuntimeError("conflicting vector document")
+        metadata = found["metadatas"][0] or {}
+        if any(metadata.get(key) != expected_metadata[key] for key in immutable_metadata):
+            raise RuntimeError("conflicting vector metadata")
+        return True
 
     try:
-        database.save_generated_content(record)
-    except Exception as structured_error:
-        raise RuntimeError(
-            "Error occurred while saving generated content to structured database "
-            f"sqlite: {structured_error}"
-        ) from structured_error
-
-    try:
-        database.save_embedding_content(record)
-    except Exception as vector_error:
+        vector = database._create_vector_memory()
+        expected_metadata = database._build_vector_metadata(asdict(record))
+        immutable_metadata = set(expected_metadata) - {"status", "published_at", "performance_level"}
+        if not verify_vector():
+            vector.add_content_if_absent(content_id=record.content_id, embedding_text=record.embedding_text,
+                                         metadata=expected_metadata)
+        if not verify_vector():
+            raise RuntimeError("vector write could not be confirmed")
+        stored = database.get_content_by_id(record.content_id)
+        if stored is None or any(stored.get(key) != value for key, value in expected.items() if key not in lifecycle):
+            raise RuntimeError("structured write could not be confirmed")
+    except Exception as error:
         try:
-            database.delete_content_by_id(record.content_id)
-        except Exception as cleanup_error:
-            raise RuntimeError(
-                "Error occurred while saving generated content to vector database "
-                f"chromadb: {vector_error}; compensation delete failed: {cleanup_error}"
-            ) from vector_error
-        raise RuntimeError(
-            "Error occurred while saving generated content to vector database "
-            f"chromadb: {vector_error}"
-        ) from vector_error
-
-    structured_confirmed = bool(database.get_content_by_id(record.content_id))
-    vector_confirmed = bool(database.get_embedding_content_by_id(record.content_id))
-    return {
-        "data_writed": structured_confirmed and vector_confirmed,
-        "current_node": "CONTENT_WRITER",
-    }
+            database.log_event("v4_vector_recovery_pending", record.content_id,
+                               {"error_type": type(error).__name__, "subject": subject})
+        except Exception as evidence_error:
+            error.add_note(f"failed to record recovery evidence: {evidence_error}")
+        raise RuntimeError("v4 vector persistence or verification failed") from error
+    return {"data_writed": True, "current_node": "CONTENT_WRITER"}
 
 
 __all__ = [

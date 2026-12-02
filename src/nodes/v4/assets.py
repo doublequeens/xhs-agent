@@ -12,6 +12,7 @@ from src.asset_resolver.v4 import (
 )
 from src.schemas.assets import AssetResolutionResult
 from src.schemas.v4.direction import VisualDirectionPlanV4
+from src.schemas.v4.content import canonical_sha256_v4
 from src.visual_runtime.artifact_identity import (
     ArtifactIdentity,
     ArtifactPaths,
@@ -143,21 +144,42 @@ def asset_resolver_node(
     )
     paths = ensure_artifact_paths(resolve_artifact_paths(selected_root, identity))
 
-    result = resolve_v4_asset_directives(
-        directives=plan.asset_directives,
-        run_id=identity.run_id,
-        transaction_id=identity.revision_id,
-        artifact_paths=paths,
-        search_provider=search_provider,
-        generation_provider=generation_provider,
-        safety_checker=safety_checker,
-    )
+    result = None
+    source = state.get("revision_asset_source_v4")
+    if source is not None:
+        from src.asset_resolver.v4_reuse import reuse_asset_resolution_for_revision
+        from src.schemas.v4.content import validate_persisted_contract
+        from src.schemas.v4.direction import AssetDirectiveV4
+        if not isinstance(source, Mapping):
+            raise ValueError("v4 revision asset source is invalid")
+        source_result = validate_persisted_contract(source["source_result"], AssetResolutionResult)
+        source_directives = tuple(validate_persisted_contract(item, AssetDirectiveV4) for item in source["source_directives"])
+        source_paths = source["source_paths"]
+        if not isinstance(source_paths, ArtifactPaths):
+            raise ValueError("v4 revision asset source paths are invalid")
+        result = reuse_asset_resolution_for_revision(
+            source_result=source_result, source_result_sha256=source["source_result_sha256"],
+            source_paths=source_paths, source_directives=source_directives,
+            target_paths=paths, target_directives=plan.asset_directives,
+        )
+    if result is None:
+        result = resolve_v4_asset_directives(
+            directives=plan.asset_directives,
+            run_id=identity.run_id,
+            transaction_id=identity.revision_id,
+            artifact_paths=paths,
+            search_provider=search_provider,
+            generation_provider=generation_provider,
+            safety_checker=safety_checker,
+        )
     _assert_manifest_security(result)
     return {
         "asset_manifest": result.manifest,
         "unresolved_optional_assets": result.unresolved_optional_assets,
         "asset_transaction_evidence": result.transaction_evidence,
         "asset_resolution_result": result,
+        "asset_resolution_result_sha256_v4": canonical_sha256_v4(result.model_dump(mode="json")),
+        "revision_asset_source_v4": None,
         "artifact_paths": paths,
         "asset_transaction_paths": paths,
         "current_node": _CURRENT_NODE,

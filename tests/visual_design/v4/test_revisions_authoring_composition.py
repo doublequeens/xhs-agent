@@ -59,7 +59,9 @@ def test_first_composition_repeated_failure_repaginates_without_a_design_plan() 
     assert "carousel_design_plan" in request.invalidation.downstream_contracts
 
 
-def test_second_identical_composition_repeated_failure_still_exhausts() -> None:
+def test_composition_repeated_failure_gets_two_rounds_then_exhausts() -> None:
+    """Budget contract (2026-09-22, user-approved): two repair rounds per
+    fingerprint, third occurrence interrupts (was: second exhausted)."""
     failure = _q1_failure()
     first = route_revision(
         failure,
@@ -73,12 +75,23 @@ def test_second_identical_composition_repeated_failure_still_exhausts() -> None:
         first, failure, candidate_id="candidate-1", revision_id="revision-1"
     )
 
+    second = route_revision(
+        failure,
+        history=(event,),
+        candidate_id="candidate-1",
+        prior_revision_id="revision-1",
+    )
+    assert second.permitted_operations == first.permitted_operations
+
+    second_event = append_revision_event(
+        second, failure, candidate_id="candidate-1", revision_id="revision-2"
+    )
     from src.schemas.v4.revision import VisualExecutionInterrupted
 
     with pytest.raises(VisualExecutionInterrupted):
         route_revision(
             failure,
-            history=(event,),
+            history=(event, second_event),
             candidate_id="candidate-1",
-            prior_revision_id="revision-1",
+            prior_revision_id="revision-2",
         )

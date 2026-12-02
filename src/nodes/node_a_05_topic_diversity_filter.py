@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 from memory.memory_manager import XHSMemoryManager
 from src.schemas.topic_signal import TopicGenerationTrace
+from src.tools.typesafe_client import maybe_typesafe_client
 from src.topic_signals.diversity import filter_topic_candidates
 from src.utils import _get_value
 
@@ -12,7 +13,11 @@ def topic_diversity_filter_node(state: dict) -> dict:
     candidates = state.get("topic_candidates", [])
     trends_num = state.get("trends_num") or 10
 
-    selected, metrics = filter_topic_candidates(candidates, trends_num=trends_num)
+    selected, metrics = filter_topic_candidates(
+        candidates,
+        trends_num=trends_num,
+        typesafe_client=maybe_typesafe_client(),
+    )
 
     domain_context = state["domain_context"]
     now = state.get("_now_for_test") or datetime.now(ZoneInfo("Asia/Shanghai"))

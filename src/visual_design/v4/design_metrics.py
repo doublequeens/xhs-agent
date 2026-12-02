@@ -483,6 +483,8 @@ def _contrast(first: str, second: str) -> float:
     return (brighter + 0.05) / (darker + 0.05)
 
 
+
+
 def _painted_box(page: CompiledPageV4, element) -> _Box:
     box = _box(element)
     if not isinstance(element, TextElement):

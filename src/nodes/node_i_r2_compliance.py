@@ -1,11 +1,13 @@
 import json
 from copy import copy
+from collections.abc import Mapping
 
 from langchain_core.prompts import PromptTemplate
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from src.domain import find_policy_violations
 from src.models import get_model
 from src.schemas import AgentState, R2Output
+from src.schemas.decision import DecisionTrace, R2ContentSnapShoot, R2Input, RevisionMeta
 from src.nodes.publish_patch import (
     extract_storyboard_visible_text,
     merge_storyboard_visible_text,
@@ -101,8 +103,54 @@ def r2_compliance_node(state: AgentState) -> AgentState:
     """
 
     decision_output = state["decision_output"]
-    r2_input = decision_output.normalized_input.r2_input
+    r2_input = _get_value(_get_value(decision_output, "normalized_input"), "r2_input")
+    if isinstance(r2_input, Mapping):
+        r2_input = R2Input.model_validate(r2_input)
+    reviewed_copy = state.get("r2_input_v4")
+    if reviewed_copy is not None and r2_input is None:
+        prior = state.get("r2_output")
+        if prior is None or _get_value(prior, "content_snapshot") is None:
+            raise ValueError("reviewed copy requires a prior R2 snapshot")
+        r2_input = R2Input.model_construct(
+            content_snapshot=_get_value(prior, "content_snapshot"),
+            revision_meta=_get_value(prior, "revision_meta"),
+            decision_trace=DecisionTrace(source_node="HUMAN_REVIEW", why_this_route=["reviewed copy requires compliance"]),
+        )
     content_snapshot = _get_value(r2_input, "content_snapshot")
+    fresh_budget = state.get("copy_manual_content_budget_v4") is True
+    if fresh_budget:
+        if reviewed_copy is None:
+            raise ValueError("fresh copy budget requires reviewed copy")
+        fresh_meta = RevisionMeta(
+            revision_id=f"manual-copy-{state.get('copy_review_round_v4') or 1}",
+            round=0, diff_summary=[], next_actions=[],
+        )
+        r2_input = r2_input.model_copy(update={"revision_meta": fresh_meta})
+    if reviewed_copy is not None:
+        if not isinstance(reviewed_copy, Mapping):
+            raise ValueError("r2_input_v4 must contain reviewed copy")
+        fields = {"revised_title": "title", "revised_md": "content", "best_cover_copy": "cover_copy"}
+        updates = {}
+        for destination, source in fields.items():
+            value = reviewed_copy.get(source)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"r2_input_v4.{source} must be non-empty text")
+            updates[destination] = value
+        if isinstance(content_snapshot, Mapping):
+            content_snapshot = R2ContentSnapShoot.model_validate({**content_snapshot, **updates})
+        elif hasattr(content_snapshot, "model_dump"):
+            content_snapshot = type(content_snapshot).model_validate(
+                {**content_snapshot.model_dump(), **updates}
+            )
+        else:
+            content_snapshot = copy(content_snapshot)
+            for name, value in updates.items():
+                setattr(content_snapshot, name, value)
+        if hasattr(r2_input, "model_copy"):
+            r2_input = r2_input.model_copy(update={"content_snapshot": content_snapshot})
+        else:
+            r2_input = copy(r2_input)
+            r2_input.content_snapshot = content_snapshot
     prior_visible_text = extract_storyboard_visible_text(
         (state.get("publish_package") or {}).get("storyboards")
     )
@@ -162,7 +210,7 @@ def r2_compliance_node(state: AgentState) -> AgentState:
         HumanMessage(content=human_prompt)
     ]
     
-    llm = get_model("deepseek")
+    llm = get_model(state.get("review_provider") or "deepseek")
     selected_narrative_plan = _get_value(content_snapshot, "narrative_plan")
     r2_output: R2Output | None = None
     last_error: Exception | None = None
@@ -203,6 +251,11 @@ def r2_compliance_node(state: AgentState) -> AgentState:
         raise RuntimeError(
             f"r2 compliance produced no output: {last_error}"
         )
+
+    if fresh_budget:
+        # The model cannot inherit or invent the old exhausted budget on the
+        # first compliance pass of an explicitly rejected copy candidate.
+        r2_output.revision_meta = fresh_meta
 
     require_same_narrative_plan(
         r2_output.content_snapshot.narrative_plan,
@@ -248,5 +301,7 @@ def r2_compliance_node(state: AgentState) -> AgentState:
 
     return {
         "r2_output": r2_output,
+        "r2_input_v4": None,
+        "copy_manual_content_budget_v4": None,
         "selected_narrative_plan": selected_narrative_plan,
         "current_node": "R2_COMPLIANCE"}

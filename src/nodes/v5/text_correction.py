@@ -58,11 +58,15 @@ def correct_page_text(
     from src.visual_ai.protocols import InvocationRequest
 
     prompt = build_correction_prompt(regions, texts)
+    # Text corrections get their own revision identity so they don't
+    # exhaust the main candidate's attempt budget (run: 14 calls hit the
+    # ceiling with generation + correction combined).
+    correction_revision = f"{request_identity['revision_id']}-fix-{page_id}"
     request = InvocationRequest(
         run_id=request_identity["run_id"],
         run_mode=request_identity["run_mode"],
         candidate_id=request_identity["candidate_id"],
-        revision_id=request_identity["revision_id"],
+        revision_id=correction_revision,
         parent_revision_id=request_identity.get("parent_revision_id"),
         node="text_correction",
         page_ids=(page_id,),
@@ -76,11 +80,13 @@ def correct_page_text(
         },
         image_inputs=(png_bytes,),
     )
-    result = (
-        gateway.generate_image(request)
-        if policy is None
-        else gateway.generate_image(request, policy)
+    from src.visual_ai.protocols import InvocationPolicy
+
+    effective_policy = policy or InvocationPolicy(
+        deadline_seconds=300.0,
+        candidate_attempt_ceiling=100,
     )
+    result = gateway.generate_image(request, effective_policy)
     return result.bytes if hasattr(result, "bytes") else result.data
 
 

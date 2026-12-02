@@ -199,7 +199,8 @@ def test_decision_factory_hashes_omitted_defaults_and_roundtrips():
 @pytest.mark.parametrize(
     "action,field,value",
     [
-        ("REQUEST_REVISION", "feedback", "x"),
+        ("REQUEST_REVISION", "feedback", ""),
+        ("REQUEST_REVISION", "feedback", "  "),
         ("AESTHETIC_OVERRIDE", "rationale", "x"),
         ("VISIBLE_COPY_EDIT", "visible_copy_payload", "x"),
     ],
@@ -207,6 +208,11 @@ def test_decision_factory_hashes_omitted_defaults_and_roundtrips():
 def test_intent_requires_substantive_text_for_action_payloads(action, field, value):
     with pytest.raises(ValidationError):
         HumanReviewIntentV4(action=action, **{field: value})
+
+
+@pytest.mark.parametrize("feedback", ["改", "x"])
+def test_revision_intent_accepts_single_character_nonblank_feedback(feedback):
+    assert HumanReviewIntentV4(action="REQUEST_REVISION", feedback=feedback).feedback == feedback
 
 
 @pytest.mark.parametrize(

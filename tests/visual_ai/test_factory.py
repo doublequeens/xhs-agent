@@ -130,3 +130,51 @@ def test_v4_factory_accepts_explicit_fake_provider_without_api_key(
     )
     assert gateway.provider_config.provider == "fake"
     assert gateway.provider_config.api_key == ""
+
+
+def test_authoring_model_splits_from_visual_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run 2026-09-22T1637: gemini-3.1-flash-image (an image model) could
+    not produce placement-valid structured pagination even with two repair
+    rounds per fingerprint — the structured text path gets its own model via
+    GEMINI_AUTHORING_MODEL while image generation keeps the visual model."""
+    from src.visual_ai.factory import configured_authoring_model
+
+    monkeypatch.delenv("GEMINI_VISUAL_MODEL", raising=False)
+    monkeypatch.setenv("GEMINI_AUTHORING_MODEL", "gemini-flash-latest")
+    client = FakeClient()
+
+    structured = get_structured_visual_model(client=client)
+    image = get_image_generation_provider(client=client)
+
+    assert structured.model == "gemini-flash-latest"
+    assert image.model == DEFAULT_VISUAL_MODEL
+    assert configured_authoring_model() == "gemini-flash-latest"
+
+
+def test_authoring_model_defaults_to_visual_model_when_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.visual_ai.factory import configured_authoring_model
+
+    monkeypatch.delenv("GEMINI_VISUAL_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_AUTHORING_MODEL", raising=False)
+
+    assert configured_authoring_model() == DEFAULT_VISUAL_MODEL
+
+
+def test_v4_gateway_default_config_carries_authoring_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_AUTHORING_MODEL", "gemini-flash-latest")
+
+    gateway = get_v4_visual_llm_gateway(
+        ledger_path=tmp_path / "ledger.sqlite",
+        result_root=tmp_path / "results",
+        worker=object(),
+    )
+
+    assert gateway.provider_config.model == DEFAULT_VISUAL_MODEL
+    assert gateway.provider_config.text_model == "gemini-flash-latest"

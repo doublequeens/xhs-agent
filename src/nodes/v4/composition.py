@@ -84,6 +84,8 @@ def build_layout_program(
     family: TemplateFamilyV4,
     narrative: CarouselNarrativeV4 | Mapping[str, Any],
     resolved_directive_ids: frozenset[str] | set[str] | None = None,
+    fallback_placement: bool = False,
+    fragment_roles: Mapping[str, str] | None = None,
 ) -> LayoutProgramV4:
     """Build a hash-bound structural program without rendering or provider calls.
 
@@ -114,7 +116,12 @@ def build_layout_program(
         raise ValueError("narrative beat sequence does not match page brief sequence")
     if tuple(beat.fragment_refs) != tuple(page.fragment_refs):
         raise ValueError("narrative beat fragment_refs do not match page brief fragment_refs")
-    if grammar_id not in page.preferred_compositions:
+    if not fallback_placement and grammar_id not in page.preferred_compositions:
+        # Preferred-compositions membership is a hard contract for caller
+        # choices; the deterministic fallback below is the one sanctioned
+        # path beyond it (run 2026-09-21T1328: the fallback was dead code —
+        # every registry grammar was rejected here, so pages whose model
+        # preferences were all task-kind-incompatible could never place).
         raise ValueError(
             f"grammar {grammar_id!r} is not present in page brief preferred compositions"
         )
@@ -160,10 +167,29 @@ def build_layout_program(
         or any(fragment_ref not in set(fragment_refs) for fragment_ref in visual_priority)
     ):
         raise ValueError("visual_priority must be unique and page-local fragment references")
+    # Run 2026-09-22T0226 (page_5, jev option B): the primary-focus anchor
+    # must be the first DISPLAY-class fragment (priority order, then page
+    # order) so the compiler's primary-focus-in-hero invariant (run 43) and
+    # the role-aware region routing agree by construction. A page with no
+    # display-class fragment (e.g. a whole comparison table) carries no
+    # primary focus at all — every emphasis is secondary.
+    display_roles = {"title", "cover", "heading", "table_header"}
+    display_anchor: str | None = None
+    if fragment_roles is not None:
+        for candidate in (*visual_priority, *fragment_refs):
+            if fragment_roles.get(candidate) in display_roles:
+                display_anchor = candidate
+                break
+    else:
+        display_anchor = visual_priority[0] if visual_priority else None
     emphasis_rules = tuple(
         EmphasisRuleV4(
             rule_id=f"emphasis-{index}",
-            kind="primary_focus" if index == 0 else "secondary_focus",
+            kind=(
+                "primary_focus"
+                if fragment_ref == display_anchor
+                else "secondary_focus"
+            ),
             target_fragment_refs=(fragment_ref,),
             priority=index,
         )
@@ -189,6 +215,20 @@ def build_layout_program(
             break
 
     def _region_for_fragment(index: int, fragment_ref: str) -> str:
+        if display_anchor is not None:
+            if fragment_ref == display_anchor:
+                return region_ids[0]
+            # Run 2026-09-23T0210 (page-01): round-robin sent a 44-char
+            # cover fragment into editorial_hero's 240px accent lane where
+            # no font size could fit it. Non-anchor DISPLAY-class fragments
+            # (cover copy beside the title anchor) take the wide support
+            # region; body/table fragments keep the secondary round-robin.
+            if len(region_ids) > 1:
+                if (fragment_roles or {}).get(fragment_ref) in display_roles:
+                    return region_ids[1]
+                secondary = region_ids[1:]
+                return secondary[index % len(secondary)]
+            return region_ids[0]
         if visual_priority and fragment_ref == visual_priority[0]:
             return region_ids[0]
         return region_ids[index % len(region_ids)]
@@ -214,13 +254,17 @@ def build_layout_program(
         second_count = sum(1 for item in _placements if item.region_id == second)
         # Round-robin phases hit a symmetric pair an odd number of times
         # (run 47 restart: left=2; right=1). Move one non-pair placement to
-        # the lighter side; order values stay as authored.
+        # the lighter side; order values stay as authored. The display
+        # anchor is never a donor — stealing the anchor out of the primary
+        # region breaks the compiler's primary-focus invariant (run
+        # 2026-09-23T0210 follow-up).
         while first_count != second_count:
             donor = next(
                 (
                     item
                     for item in reversed(_placements)
                     if item.region_id not in symmetric_pair
+                    and item.fragment_ref != display_anchor
                 ),
                 None,
             )
@@ -386,11 +430,63 @@ def composition_planning_node(state: Mapping[str, Any]) -> dict[str, Any]:
         value is not None
         for value in (atom_set_value, semantic_model_value, candidate_id_value, run_id_value)
     )
+    fragment_roles = None
+    if semantic_model_value is not None and hasattr(semantic_model_value, "fragments"):
+        fragment_roles = {
+            fragment.fragment_id: fragment.semantic_role
+            for fragment in semantic_model_value.fragments
+        }
+    request = state.get("revision_request_v4")
+    alternatives = {}
+    if request is not None:
+        from src.schemas.v4.content import validate_persisted_contract
+        from src.schemas.v4.revision import RevisionRequestV4
+        from src.schemas.v4.layout import CarouselDesignPlanV4
+        request = validate_persisted_contract(request, RevisionRequestV4)
+        request.validate_contract()
+        if request.permitted_operations == ("CHANGE_GRAMMAR",):
+            from src.schemas.v4.revision import RevisionEventV4
+            history = state.get("revision_history_v4") or ()
+            if not history:
+                raise ValueError("grammar revision requires durable event")
+            event = validate_persisted_contract(history[-1], RevisionEventV4)
+            event.validate_contract()
+            if (event.revision_id != state.get("revision_id")
+                or event.operation != "CHANGE_GRAMMAR"
+                or event.failure_fingerprints != request.failure_fingerprints
+                or event.page_brief_set_sha256 != request.page_brief_set_sha256
+                or event.carousel_design_plan_sha256 != request.carousel_design_plan_sha256
+                or event.approved_grammar_alternatives != request.approved_grammar_alternatives):
+                raise ValueError("grammar revision event does not authorize request")
+            source = state.get("revision_grammar_source_v4")
+            if not isinstance(source, Mapping):
+                raise ValueError("grammar revision requires saved source witness")
+            source_pages = validate_persisted_contract(source.get("page_brief_set"), PageBriefSetV4)
+            source_plan = validate_persisted_contract(source.get("carousel_design_plan"), CarouselDesignPlanV4)
+            source_pages.validate_integrity(); source_plan.validate_integrity()
+            if (source_pages.canonical_sha256 != request.page_brief_set_sha256
+                or source_plan.canonical_sha256 != request.carousel_design_plan_sha256
+                or page_set.canonical_sha256 != source_pages.canonical_sha256
+                or source_plan.page_brief_set_sha256 != source_pages.canonical_sha256):
+                raise ValueError("grammar revision source witness is stale")
+            old_pages = {p.page_id: p for p in source_plan.pages}
+            briefs = {p.page_id: p for p in source_pages.pages}
+            for alternative in request.approved_grammar_alternatives:
+                page = briefs.get(alternative.page_id)
+                old_page = old_pages.get(alternative.page_id)
+                if page is None or old_page is None:
+                    raise ValueError("grammar revision source page missing")
+                choices = tuple(g for g in page.preferred_compositions if g != old_page.layout_program.grammar_id)
+                if not choices or choices[0] != alternative.grammar_id:
+                    raise ValueError("grammar revision alternative is unauthorized")
+                alternatives[alternative.page_id] = alternative.grammar_id
     programs = []
+    unplaceable_pages: list[tuple[str, tuple[str, ...]]] = []
     for page in page_set.pages:
         errors: list[str] = []
         placed = False
-        for grammar_id in page.preferred_compositions:
+        choices = (alternatives[page.page_id],) if page.page_id in alternatives else page.preferred_compositions
+        for grammar_id in choices:
             try:
                 program = build_layout_program(
                     page,
@@ -398,6 +494,7 @@ def composition_planning_node(state: Mapping[str, Any]) -> dict[str, Any]:
                     family=family,
                     narrative=narrative,
                     resolved_directive_ids=resolved_directive_ids,
+                    fragment_roles=fragment_roles,
                 )
                 if dry_run_ready:
                     compile_layout(
@@ -419,6 +516,8 @@ def composition_planning_node(state: Mapping[str, Any]) -> dict[str, Any]:
                 break
             except (ValueError, LayoutCompilationError) as error:
                 errors.append(f"{grammar_id}: {error}")
+        if not placed and page.page_id in alternatives:
+            raise ValueError("approved grammar cannot produce a compatible layout: " + "; ".join(errors))
         if not placed:
             # Deterministic geometry recovery: the provider cannot predict
             # solver geometry (run 47 restart: INSUFFICIENT_WHITESPACE with a
@@ -437,6 +536,8 @@ def composition_planning_node(state: Mapping[str, Any]) -> dict[str, Any]:
                         family=family,
                         narrative=narrative,
                         resolved_directive_ids=resolved_directive_ids,
+                        fallback_placement=True,
+                        fragment_roles=fragment_roles,
                     )
                     if dry_run_ready:
                         compile_layout(
@@ -459,11 +560,41 @@ def composition_planning_node(state: Mapping[str, Any]) -> dict[str, Any]:
                 except (ValueError, LayoutCompilationError):
                     continue
         if not placed:
-            raise ValueError(
-                f"no preferred composition is valid for page {page.page_id!r}: "
-                + "; ".join(errors)
+            # An unplaceable page is an authoring-layer pagination defect that
+            # deterministic placement cannot recover from (run 2026-09-20T1637:
+            # every grammar failed the heading font floor). Surface it as a
+            # typed AUTHORING revision (REPAGINATE) instead of a hard crash:
+            # the hard gates stay hard, and the typed ladder owns the repair.
+            unplaceable_pages.append(
+                (page.page_id or f"page-{page.sequence}", tuple(page.fragment_refs))
             )
+    if unplaceable_pages:
+        from src.schemas.v4.revision import (
+            FailureFingerprintV4,
+            NormalizedFailureV4,
+        )
+
+        failures = tuple(
+            NormalizedFailureV4.from_fingerprint(
+                FailureFingerprintV4.create(
+                    node="V4_AUTHORING_QA",
+                    page_id=page_id,
+                    failure_code="PAGE_CONTENT_OVERSIZED",
+                    affected_fragment_ids=fragment_refs,
+                    geometry_region=None,
+                )
+            )
+            for page_id, fragment_refs in unplaceable_pages
+        )
+        return {
+            "normalized_failures_v4": failures,
+            "route": "revision",
+            "visual_route": "revision",
+            "current_node": "V4_COMPOSITION_PLANNING",
+        }
     return {
+        "revision_request_v4": None,
+        "revision_grammar_source_v4": None,
         "layout_programs": tuple(programs),
         "family_tokens": get_family_tokens(family),
         "current_node": "V4_COMPOSITION_PLANNING",

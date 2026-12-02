@@ -14,9 +14,10 @@ from src.domain import DomainName
 from src.run_registry import RunRegistry, RunRegistryError
 
 
-def _load_main(monkeypatch):
+def _load_main(monkeypatch, *, validate_credentials=False):
     models = ModuleType("src.models")
     models.set_default_provider = lambda _provider: None
+    models.validate_provider = lambda provider: provider.lower() if provider.lower() in {"glm", "gemini", "deepseek"} else (_ for _ in ()).throw(ValueError("Unsupported provider"))
     graph = ModuleType("src.graph")
     graph.create_graph = lambda: object()
     memory_memory_manager = ModuleType("memory.memory_manager")
@@ -34,7 +35,10 @@ def _load_main(monkeypatch):
     monkeypatch.setitem(sys.modules, "src.graph", graph)
     monkeypatch.setitem(sys.modules, "memory.memory_manager", memory_memory_manager)
     sys.modules.pop("main", None)
-    return importlib.import_module("main")
+    loaded = importlib.import_module("main")
+    if not validate_credentials:
+        monkeypatch.setattr(loaded, "validate_provider_credentials", lambda *_args: None)
+    return loaded
 
 
 @pytest.fixture(autouse=True)
@@ -1147,7 +1151,7 @@ def test_disable_new_runs_does_not_block_v4_resume(monkeypatch, tmp_path):
     )
 
     assert resumed == (run.thread_id, False)
-    assert registry.get_by_thread_id(run.thread_id).execution_state == "RUNNING"
+    assert registry.get_by_thread_id(run.thread_id).execution_state == "INTERRUPTED_RETRYABLE"
 
 
 def test_disable_new_runs_blocks_interactive_new_without_registry_mutation(monkeypatch, tmp_path):
@@ -1215,7 +1219,7 @@ def test_resume_of_historical_row_fails_before_mutating_it(monkeypatch, tmp_path
     )
     before = registry.get_by_thread_id(run.thread_id)
 
-    with pytest.raises(RunRegistryError, match="old checkpoint.*remove"):
+    with pytest.raises(RunRegistryError, match="unsupported production workflow_version"):
         main.select_run(registry, main.parse_cli_args(["--resume", run.thread_id]))
 
     assert registry.get_by_thread_id(run.thread_id) == before
@@ -1236,7 +1240,7 @@ def test_default_selection_shows_business_summary_and_reuses_chosen_thread(monke
     selection = main.select_run(registry, args, input_fn=lambda _prompt: str(chosen.run_id))
 
     assert selection == (chosen.thread_id, False)
-    assert registry.get_by_thread_id(chosen.thread_id).status == "running"
+    assert registry.get_by_thread_id(chosen.thread_id).status == "interrupted"
     assert older.focus_keyword in capsys.readouterr().out
 
 
@@ -1301,7 +1305,7 @@ def test_v4_resume_uses_execution_state_and_preserves_waiting_human(monkeypatch,
         retry.thread_id,
         False,
     )
-    assert registry.get_by_thread_id(retry.thread_id).execution_state == "RUNNING"
+    assert registry.get_by_thread_id(retry.thread_id).execution_state == "INTERRUPTED_RETRYABLE"
 
     assert main.select_run(
         registry,
@@ -1328,7 +1332,7 @@ def test_resume_prefers_exact_numeric_thread_id_over_run_id_collision(monkeypatc
     selection = main.select_run(registry, main.parse_cli_args(["--resume", "1"]))
 
     assert selection == (numeric_thread.thread_id, False)
-    assert registry.get_by_thread_id(numeric_thread.thread_id).status == "running"
+    assert registry.get_by_thread_id(numeric_thread.thread_id).status == "interrupted"
     assert registry.get_by_thread_id(unrelated.thread_id).status == "interrupted"
 
 
@@ -1447,7 +1451,7 @@ def test_stream_syncs_last_node_and_summary_before_clean_export(monkeypatch, tmp
 
     updated = registry.get_by_thread_id(run.thread_id)
     assert updated.status == "running"
-    assert updated.last_node == "TITLE_RANKER"
+    assert updated.last_node == "title_ranker"
     assert updated.topic_summary == "防晒后底妆卡粉"
 
 
@@ -1461,6 +1465,7 @@ def test_main_marks_timeout_interrupted_with_truncated_reason(monkeypatch, tmp_p
     monkeypatch.setattr(main, "select_run", lambda *_args, **_kwargs: (run.thread_id, False))
     monkeypatch.setattr(main, "XHSMemoryManager", lambda *_args: SimpleNamespace(init_db=lambda *_: None))
     monkeypatch.setattr(main, "_create_v4_graph", lambda: SimpleNamespace(
+        update_state=lambda *_args: None,
         get_state=lambda _config: SimpleNamespace(
             values={"domain_context": {"domain": "beauty"}, "trends": []},
             next=("node",),
@@ -1530,7 +1535,8 @@ def test_v4_waiting_resume_marks_checkpoint_bootstrap_failure_retryable(monkeypa
             raise RuntimeError("memory bootstrap failed")
 
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", path)
-    monkeypatch.setattr(main, "_create_v4_graph", lambda: object())
+    monkeypatch.setattr(main, "_create_v4_graph", lambda: SimpleNamespace(get_state=lambda _c: SimpleNamespace(
+        values={"content_provider": "glm", "review_provider": "deepseek"}, next=("node",))))
     monkeypatch.setattr(main, "XHSMemoryManager", FailingMemoryManager)
     monkeypatch.setattr("sys.argv", ["main.py", "--thread-id", run.thread_id])
 
@@ -1545,7 +1551,7 @@ def test_v4_waiting_resume_marks_checkpoint_bootstrap_failure_retryable(monkeypa
     check.close()
 
 
-def test_v4_waiting_resume_requires_external_reference_and_preserves_waiting_state(
+def test_v4_waiting_resume_rejects_invalid_reference_and_preserves_waiting_state(
     monkeypatch, tmp_path
 ):
     main = _load_main(monkeypatch)
@@ -1588,7 +1594,6 @@ def test_v4_waiting_resume_requires_external_reference_and_preserves_waiting_sta
     monkeypatch.setattr(main, "_create_v4_graph", lambda: FakeGraph())
     monkeypatch.setattr(main, "XHSMemoryManager", MemoryManager)
     cases = (
-        (["--thread-id", missing_reference_run.thread_id], missing_reference_run.thread_id),
         (
             [
                 "--resume",
@@ -1708,6 +1713,9 @@ def test_stream_completion_export_false_uses_version_aware_lifecycle(
     class FakeGraph:
         def get_state(self, _config):
             return state
+
+        def update_state(self, *_args):
+            pass
 
         def stream(self, *_args, **_kwargs):
             if False:
@@ -2062,3 +2070,747 @@ def test_export_dispatches_v4_terminal_state_to_v4_exporter(monkeypatch, tmp_pat
     )
     assert main.export_completed_publish_package(FakeGraph(), {}) is True
     assert len(calls) == 1 and "publish_package" in calls[0]
+
+
+def test_provider_configuration_is_pinned_and_backfilled(monkeypatch):
+    main = _load_main(monkeypatch)
+    args = main.parse_cli_args([])
+    pinned, updates = main.resolve_provider_configuration(args, {
+        'content_provider': 'gemini', 'review_provider': 'glm', 'drafts': ['kept']
+    })
+    assert pinned == ('gemini', 'glm')
+    assert updates == {}
+    args = main.parse_cli_args(['--provider', 'deepseek'])
+    with pytest.raises(RunRegistryError, match='content_provider.*gemini'):
+        main.resolve_provider_configuration(args, {'content_provider': 'gemini'})
+    args = main.parse_cli_args(['--review-provider', 'gemini'])
+    pinned, updates = main.resolve_provider_configuration(args, {'drafts': ['kept']})
+    assert pinned == ('glm', 'gemini')
+    assert updates == {'content_provider': 'glm', 'review_provider': 'gemini'}
+
+
+def test_credentials_validate_both_provider_keys(monkeypatch):
+    main = _load_main(monkeypatch, validate_credentials=True)
+    monkeypatch.delenv('ZHIPUAI_API_KEY', raising=False)
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+    monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+    with pytest.raises(ValueError, match='ZHIPUAI_API_KEY.*DEEPSEEK_API_KEY.*GEMINI_API_KEY'):
+        main.validate_provider_credentials('glm', 'deepseek')
+    monkeypatch.setenv('ZHIPUAI_API_KEY', 'test')
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'test')
+    with pytest.raises(ValueError, match='GEMINI_API_KEY'):
+        main.validate_provider_credentials('glm', 'deepseek')
+    monkeypatch.setenv('GEMINI_API_KEY', 'test')
+    main.validate_provider_credentials('glm', 'deepseek')
+
+
+def test_new_v5_experiment_does_not_create_registry_row(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / 'registry.sqlite')
+    monkeypatch.setenv('XHS_V5_SHADOW', '1')
+    with pytest.raises(RunRegistryError, match='v5.*unsupported'):
+        main.select_run(registry, main.parse_cli_args(['--new']))
+    assert registry.list_recent() == []
+
+
+def test_extract_updates_prefers_completed_node(monkeypatch):
+    main = _load_main(monkeypatch)
+    assert main.extract_run_updates({'current_node': 'TITLE_RANKER'}, 'decision_engine')['last_node'] == 'decision_engine'
+
+
+def test_resume_restores_and_persists_provider_configuration(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('legacy-config')
+    registry.close()
+    values = {'drafts': ['unchanged'], 'content_provider': 'gemini'}
+    events = []
+
+    class Graph:
+        def get_state(self, _config):
+            return SimpleNamespace(values=values.copy(), next=('r1_reflector',))
+        def update_state(self, _config, updates):
+            events.append(('update', updates.copy()))
+            values.update(updates)
+
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: Graph())
+    monkeypatch.setattr(main, 'set_default_provider', lambda p: events.append(('default', p)))
+    monkeypatch.setattr(main, 'validate_provider_credentials', lambda *p: events.append(('validate', p)))
+    monkeypatch.setattr(main, 'stream_graph_until_stop', lambda *_a, **_k: events.append(('stream', values.copy())) or None)
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--resume', run.thread_id, '--review-provider', 'glm'])
+    main.main()
+    assert events == [('validate', ('gemini', 'glm')), ('default', 'gemini'),
+                      ('update', {'review_provider': 'glm'}), ('stream', values)]
+    assert values['drafts'] == ['unchanged']
+
+
+@pytest.mark.parametrize('flag', ['--resume', '--thread-id'])
+def test_resume_missing_checkpoint_never_starts_new_run(monkeypatch, tmp_path, capsys, flag):
+    main = _load_main(monkeypatch)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('missing-checkpoint')
+    registry.close()
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: SimpleNamespace(get_state=lambda _c: SimpleNamespace(values={}, next=())))
+    monkeypatch.setattr(sys, 'argv', ['main.py', flag, run.thread_id])
+    with pytest.raises(SystemExit):
+        main.main()
+    assert 'checkpoint 不存在' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('node_name', ['node_h_r1_reflector', 'node_i_r2_compliance'])
+def test_review_nodes_use_persisted_provider(monkeypatch, node_name):
+    module = importlib.import_module(f'src.nodes.{node_name}')
+    seen = []
+    class ReachedModel(Exception):
+        pass
+    def get_model(provider):
+        seen.append(provider)
+        raise ReachedModel()
+    monkeypatch.setattr(module, 'get_model', get_model)
+    monkeypatch.setattr(module, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(module, 'serialize_prompt_value', str)
+    r1 = SimpleNamespace(content_candidate=SimpleNamespace(narrative_plan=None))
+    r2 = SimpleNamespace(content_snapshot={})
+    state = {'decision_output': SimpleNamespace(normalized_input=SimpleNamespace(r1_input=r1, r2_input=r2)), 'review_provider': 'gemini'}
+    if node_name == 'node_i_r2_compliance':
+        monkeypatch.setattr(module, '_find_deterministic_policy_issues', lambda *_: [])
+        monkeypatch.setattr(module, '_find_unresolved_claims', lambda *_: [])
+        node = module.r2_compliance_node
+    else:
+        node = module.r1_reflector_node
+    with pytest.raises(ReachedModel):
+        node(state)
+    assert seen == ['gemini']
+
+
+def test_existing_v4_resume_ignores_v5_new_run_environment(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / 'runs.sqlite')
+    run = registry.create_run('v4-existing')
+    monkeypatch.setenv('XHS_V5_SHADOW', '1')
+    monkeypatch.setenv('XHS_V5_SHADOW_WORKFLOW', 'llm_scene_v5')
+    assert main.select_run(registry, main.parse_cli_args(['--resume', run.thread_id])) == (run.thread_id, False)
+
+
+def test_v5_waiting_run_reports_unsupported_not_review_reference(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / 'runs.sqlite')
+    run = registry.create_run('v5-waiting', workflow_version='llm_scene_v5', execution_state='WAITING_HUMAN')
+    with pytest.raises(RunRegistryError, match='unsupported production workflow_version'):
+        main.select_run(registry, main.parse_cli_args(['--resume', run.thread_id]))
+
+
+@pytest.mark.parametrize('waiting', [False, True])
+def test_resume_provider_conflict_preserves_registry_and_skips_memory(monkeypatch, tmp_path, waiting):
+    main = _load_main(monkeypatch)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('conflicting-provider', execution_state='WAITING_HUMAN' if waiting else 'INTERRUPTED_RETRYABLE', error_summary='prior error')
+    before = registry.get_by_thread_id(run.thread_id)
+    registry.close()
+    memory_calls = []
+    state = SimpleNamespace(values={'content_provider': 'gemini', 'review_provider': 'deepseek'}, next=('human_review',) if waiting else ('node',))
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: SimpleNamespace(get_state=lambda _c: state))
+    monkeypatch.setattr(main, 'XHSMemoryManager', lambda *_a: memory_calls.append('opened'))
+    monkeypatch.setattr(main, '_read_v4_review_reference', lambda _p: SimpleNamespace(model_dump=lambda **_: {}))
+    argv = ['main.py', '--resume', run.thread_id, '--provider', 'glm']
+    if waiting:
+        argv += ['--review-reference', str(tmp_path / 'reference.json')]
+    monkeypatch.setattr(sys, 'argv', argv)
+    with pytest.raises(SystemExit):
+        main.main()
+    check = RunRegistry(path)
+    assert check.get_by_thread_id(run.thread_id) == before
+    assert memory_calls == []
+
+
+def test_missing_checkpoint_resume_preserves_registry_and_skips_memory(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('missing-safe', execution_state='INTERRUPTED_RETRYABLE', error_summary='original')
+    before = registry.get_by_thread_id(run.thread_id)
+    registry.close()
+    calls = []
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: SimpleNamespace(get_state=lambda _c: SimpleNamespace(values={}, next=())))
+    monkeypatch.setattr(main, 'XHSMemoryManager', lambda *_a: calls.append('memory'))
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--resume', run.thread_id])
+    with pytest.raises(SystemExit):
+        main.main()
+    check = RunRegistry(path)
+    assert check.get_by_thread_id(run.thread_id) == before
+    assert calls == []
+
+
+def test_verified_approval_continues_without_model_keys(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch, validate_credentials=True)
+    for key in ('ZHIPUAI_API_KEY', 'DEEPSEEK_API_KEY', 'GEMINI_API_KEY'):
+        monkeypatch.delenv(key, raising=False)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('approved', execution_state='WAITING_HUMAN')
+    registry.close()
+    state = SimpleNamespace(values={'content_provider': 'glm', 'review_provider': 'deepseek'}, next=('human_review',))
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: SimpleNamespace(get_state=lambda _c: state))
+    monkeypatch.setattr(main, '_read_v4_review_reference', lambda _p: SimpleNamespace(model_dump=lambda **_: {}))
+    monkeypatch.setattr(main, 'run_v4_review_cli', lambda *_a, **_k: SimpleNamespace(action='APPROVE'))
+    calls = []
+    monkeypatch.setattr(main, 'stream_graph_until_stop', lambda *_a, **_k: calls.append('resumed') or None)
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--resume', run.thread_id, '--review-reference', str(tmp_path / 'reference.json')])
+    main.main()
+    assert calls == ['resumed']
+
+
+def test_verified_revision_requires_credentials_before_resume(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch, validate_credentials=True)
+    for key in ('ZHIPUAI_API_KEY', 'DEEPSEEK_API_KEY', 'GEMINI_API_KEY'):
+        monkeypatch.delenv(key, raising=False)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('revision', execution_state='WAITING_HUMAN', error_summary='prior')
+    before = registry.get_by_thread_id(run.thread_id)
+    registry.close()
+    state = SimpleNamespace(values={'content_provider': 'glm', 'review_provider': 'deepseek'}, next=('human_review',))
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: SimpleNamespace(get_state=lambda _c: state))
+    monkeypatch.setattr(main, '_read_v4_review_reference', lambda _p: SimpleNamespace(model_dump=lambda **_: {}))
+    monkeypatch.setattr(main, 'run_v4_review_cli', lambda *_a, **_k: SimpleNamespace(action='VISIBLE_COPY_EDIT'))
+    calls = []
+    monkeypatch.setattr(main, 'stream_graph_until_stop', lambda *_a, **_k: calls.append('resumed'))
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--resume', run.thread_id, '--review-reference', str(tmp_path / 'reference.json')])
+    with pytest.raises(SystemExit):
+        main.main()
+    check = RunRegistry(path)
+    assert check.get_by_thread_id(run.thread_id) == before
+    assert calls == []
+
+
+def test_unverified_approval_never_resumes_without_credentials(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch, validate_credentials=True)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('forged', execution_state='WAITING_HUMAN')
+    registry.close()
+    state = SimpleNamespace(values={'content_provider': 'glm', 'review_provider': 'deepseek'}, next=('human_review',))
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: SimpleNamespace(get_state=lambda _c: state))
+    monkeypatch.setattr(main, '_read_v4_review_reference', lambda _p: SimpleNamespace(model_dump=lambda **_: {'action': 'APPROVE'}))
+    def reject(*_a, **_k):
+        raise RunRegistryError('forged reference')
+    monkeypatch.setattr(main, 'run_v4_review_cli', reject)
+    calls = []
+    monkeypatch.setattr(main, 'stream_graph_until_stop', lambda *_a, **_k: calls.append('resumed'))
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--resume', run.thread_id, '--review-reference', str(tmp_path / 'reference.json')])
+    with pytest.raises(SystemExit):
+        main.main()
+    assert calls == []
+    check = RunRegistry(path)
+    assert check.get_by_thread_id(run.thread_id).execution_state == 'WAITING_HUMAN'
+
+
+def test_runtime_failure_records_graph_task_error_node(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('task-error', execution_state='INTERRUPTED_RETRYABLE', last_node='decision_engine')
+    registry.close()
+    state = SimpleNamespace(values={'content_provider': 'glm', 'review_provider': 'deepseek'}, next=('r1_reflector',), tasks=(SimpleNamespace(name='r1_reflector', error=RuntimeError('failed')),))
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: SimpleNamespace(get_state=lambda _c: state))
+    monkeypatch.setattr(main, 'stream_graph_until_stop', lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError('failed')))
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--resume', run.thread_id])
+    with pytest.raises(SystemExit):
+        main.main()
+    check = RunRegistry(path)
+    failed = check.get_by_thread_id(run.thread_id)
+    assert failed.last_node == 'r1_reflector'
+    assert failed.error_summary == 'RuntimeError: failed'
+
+
+def test_terminal_review_reprompts_and_preflights_before_response(monkeypatch):
+    main = _load_main(monkeypatch)
+    import src.review.terminal as terminal
+    info = {'preview_uri': 'file:///verified/preview.html', 'binding': {'hash': 'ok'},
+            'aesthetic': {'passed': False, 'issues': ['contrast']}}
+    monkeypatch.setattr(terminal, 'prepare_review', lambda *_: info)
+    monkeypatch.setattr(terminal, 'build_resume_response', lambda state, kind, answer, feedback, binding: {
+        'intent': {'action': 'AESTHETIC_OVERRIDE', 'rationale': 'accepted'}, 'terminal_binding': binding})
+    answers = iter(['maybe', 'YES'])
+    output = []
+    preflight = []
+    response = main.collect_v4_terminal_review({}, 'v4_human_review', input_fn=lambda _: next(answers),
+        output_fn=output.append, interactive=True, credential_preflight=lambda *args: preflight.append(args))
+    assert response['intent']['action'] == 'AESTHETIC_OVERRIDE'
+    assert not preflight
+    assert any('file:///verified/preview.html' in line for line in output)
+    assert any('contrast' in line for line in output)
+    assert any('接受' in line for line in output)
+
+
+def test_select_waiting_run_without_reference(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    registry = RunRegistry(tmp_path / 'runs.sqlite')
+    run = registry.create_run('waiting', execution_state='WAITING_HUMAN')
+    assert main.select_run(registry, main.parse_cli_args(['--resume', run.thread_id])) == ('waiting', False)
+
+
+def test_copy_review_required_on_new_initial_state(monkeypatch):
+    main = _load_main(monkeypatch)
+    assert main.create_initial_state(main.parse_cli_args(['--new']))['copy_review_required_v4'] is True
+
+
+@pytest.mark.parametrize("cancel_error", [EOFError, KeyboardInterrupt])
+def test_terminal_copy_checkpoint_cancel_and_resume(monkeypatch, tmp_path, cancel_error):
+    main = _load_main(monkeypatch)
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.graph import START, END, StateGraph
+    from src.schemas.v4.agent_state import AgentStateV4
+    from src.nodes.v4 import copy_review
+    monkeypatch.setattr(copy_review, 'COPY_REVIEW_ROOT', tmp_path / 'copy')
+    builder = StateGraph(AgentStateV4)
+    builder.add_node('copy_review', copy_review.copy_review_node)
+    builder.add_edge(START, 'copy_review')
+    builder.add_edge('copy_review', END)
+    graph = builder.compile(checkpointer=MemorySaver())
+    config = {'configurable': {'thread_id': 'copy'}}
+    state = {'run_id': 'copy', 'candidate_id': 'candidate-1', 'revision_id': 'revision-1',
+             'run_mode': 'production', 'copy_review_required_v4': True,
+             'publish_package': {'title': '标题', 'cover_copy': '封面', 'content': '正文', 'hashtags': ['护肤']}}
+    registry = RunRegistry(tmp_path / 'runs.sqlite')
+    registry.create_run('copy')
+    monkeypatch.setattr(main, 'export_completed_publish_package', lambda *_: True)
+    def cancel(_):
+        raise cancel_error
+    assert main.stream_graph_until_stop(graph, state, config, registry=registry, thread_id='copy',
+        input_fn=cancel, interactive=True) is None
+    assert registry.get_by_thread_id('copy').execution_state == 'WAITING_HUMAN'
+    assert not graph.get_state(config).values.get('copy_review_approval_v4')
+    assert main.stream_graph_until_stop(graph, None, config, registry=registry, thread_id='copy',
+        input_fn=lambda _: 'YES', interactive=True,
+        resume_updates={'review_provider': 'gemini'}) is True
+    assert graph.get_state(config).values['review_provider'] == 'gemini'
+    assert copy_review.verify_copy_approval(graph.get_state(config).values)
+
+
+def test_terminal_drives_real_copy_and_visual_gates_in_one_process(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.graph import START, END, StateGraph
+    from src.schemas.v4.agent_state import AgentStateV4
+    from src.nodes.v4 import copy_review, human_review
+    from src.review.v4_workspace import build_review_workspace
+    from tests.review.test_v4_workspace import _inputs
+    from tests.nodes.v4.test_human_review import _state
+    monkeypatch.setattr(copy_review, 'COPY_REVIEW_ROOT', tmp_path / 'copy')
+    inputs = _inputs(tmp_path / 'world')
+    workspace = build_review_workspace(inputs)
+    identity = inputs.artifact_paths.identity
+    state = {**_state(inputs, workspace), 'run_id': identity.run_id,
+             'candidate_id': identity.candidate_id, 'revision_id': identity.revision_id,
+             'run_mode': 'production', 'copy_review_required_v4': True,
+             'publish_package': inputs.content_lock.model_dump(mode='python')}
+    for name in ('content_lock', 'content_atom_set', 'semantic_content_model', 'carousel_narrative',
+                 'page_brief_set', 'visual_direction_plan', 'asset_manifest', 'asset_resolution_result'):
+        state[name] = getattr(inputs, name)
+    state.update({'artifact_paths': inputs.artifact_paths, 'review_workspace_v4': workspace,
+                  'review_workspace_reference_v4': workspace.reference,
+                  'carousel_design_plan_v4': inputs.carousel_design_plan,
+                  'design_plan_qa_result_v4': inputs.design_plan_qa,
+                  'render_manifest_v4': inputs.render_manifest, 'render_qa_result_v4': inputs.render_qa,
+                  'visual_critique_v4': inputs.visual_critique})
+    builder = StateGraph(AgentStateV4)
+    builder.add_node('copy_review', copy_review.copy_review_node)
+    builder.add_node('human_review', human_review.human_review_node)
+    builder.add_edge(START, 'copy_review')
+    builder.add_edge('copy_review', 'human_review')
+    builder.add_edge('human_review', END)
+    graph = builder.compile(checkpointer=MemorySaver())
+    config = {'configurable': {'thread_id': identity.run_id}}
+    answers = iter(['YES', 'YES'])
+    output = []
+    monkeypatch.setattr(main, 'export_completed_publish_package', lambda *_: True)
+    assert main.stream_graph_until_stop(graph, state, config, input_fn=lambda _: next(answers),
+                                       output_fn=output.append, interactive=True) is True
+    values = graph.get_state(config).values
+    assert copy_review.verify_copy_approval(values)
+    assert values['human_review_decision_reference_v4']
+    assert sum('file://' in line for line in output) == 2
+
+
+def test_terminal_copy_rejection_runs_real_r2_and_returns_to_review(monkeypatch, tmp_path):
+    from src.nodes.v4 import copy_review, copy_reviser
+    from src.nodes import node_i_r2_compliance as r2, node_j_decision_engine as decision
+    from src.nodes import node_k_hashtag_seo as hashtag, node_o_assembler as assembler
+    from tests.nodes.test_publish_metadata import _assembler_state
+    from src.schemas.topic import TopicItem
+    main = _load_main(monkeypatch)
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.graph import START, END, StateGraph
+    from src.schemas.v4.agent_state import AgentStateV4
+    from tests.dynamic_visual.golden_fixtures import all_case_ids, load_case, _build_r2_output
+    monkeypatch.setattr(copy_review, 'COPY_REVIEW_ROOT', tmp_path / 'copy')
+    previous = _build_r2_output(load_case(all_case_ids()[0]))
+    monkeypatch.setattr(copy_reviser, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: {
+        'title': '新标题', 'cover_copy': '新封面', 'content': '新正文', 'hashtags': ['新标签']}))
+    captured = []
+    monkeypatch.setattr(r2, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(r2, 'serialize_prompt_value', lambda value: captured.append(value) or str(value))
+    edited = previous.model_copy(deep=True)
+    edited.content_snapshot = edited.content_snapshot.model_copy(update={
+        'revised_title': '新标题', 'revised_md': '新正文', 'best_cover_copy': '新封面'})
+    monkeypatch.setattr(r2, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: edited.model_dump()))
+    base = _assembler_state(focus_keyword='', focus_keyword_cli_present=False)['final_content']
+    monkeypatch.setattr(decision, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(decision, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: {
+        'next_node': 'HASHTAG_SEO', 'normalized_input': {'hashtag_input': base.model_dump()}}))
+    monkeypatch.setattr(hashtag, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(hashtag, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: {'hashtags': ['旧标签']}))
+    monkeypatch.setattr(assembler, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(assembler, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: {'images': [], 'hashtags': ['旧标签'], 'notes': []}))
+    builder = StateGraph(AgentStateV4)
+    builder.add_node('copy_review', copy_review.copy_review_node)
+    builder.add_node('copy_reviser', copy_reviser.copy_reviser_node)
+    builder.add_node('r2_compliance', r2.r2_compliance_node, input_schema=AgentStateV4)
+    builder.add_conditional_edges('copy_review', lambda state: state['copy_review_route_v4'],
+                                  {'copy_reviser': 'copy_reviser', 'content_atomizer': END})
+    builder.add_edge(START, 'copy_review')
+    builder.add_edge('copy_reviser', 'r2_compliance')
+    builder.add_node('decision_engine', decision.decision_engine_node, input_schema=AgentStateV4)
+    builder.add_node('hashtag', hashtag.hashtag_node, input_schema=AgentStateV4)
+    builder.add_node('assembler', assembler.assembler_node, input_schema=AgentStateV4)
+    builder.add_edge('r2_compliance', 'decision_engine')
+    builder.add_edge('decision_engine', 'hashtag')
+    builder.add_edge('hashtag', 'assembler')
+    builder.add_edge('assembler', 'copy_review')
+    graph = builder.compile(checkpointer=MemorySaver())
+    state = {'run_id': 'copy', 'candidate_id': 'candidate-1', 'revision_id': 'revision-1',
+             'run_mode': 'production', 'copy_review_required_v4': True, 'r2_output': previous,
+             'selected_narrative_plan': previous.content_snapshot.narrative_plan,
+             'decision_output': {'normalized_input': {'r2_input': None}},
+             'publish_package': {'title': '原标题', 'cover_copy': '封面', 'content': '正文', 'hashtags': ['护肤']}}
+    snap = previous.content_snapshot
+    state['trends'] = [TopicItem.model_construct(topic_id=snap.topic_id, topic=snap.topic,
+        domain='beauty', subdomain='skincare', content_intent='how_to', risk_level='low',
+        risk_flags=[], content_contract={'content_job': 'compare_and_choose'})]
+    state['scores'] = [{'topic_id': snap.topic_id, 'angle_id': snap.angle_id,
+                        'narrative_plan': snap.narrative_plan}]
+    answers = iter(['NO', '请修改', 'YES'])
+    monkeypatch.setattr(main, 'export_completed_publish_package', lambda *_: True)
+    assert main.stream_graph_until_stop(graph, state, {'configurable': {'thread_id': 'copy'}},
+            input_fn=lambda _: next(answers), interactive=True) is True
+    assert any(getattr(getattr(item, 'content_snapshot', None), 'revised_title', None) == '新标题' for item in captured), captured
+    values = graph.get_state({'configurable': {'thread_id': 'copy'}}).values
+    assert copy_review.verify_copy_approval(values)
+    assert values['publish_package']['content'] == '新正文'
+    assert values['publish_package']['title'] == '新标题'
+    assert values['publish_package']['hashtags'] == ['新标签']
+    assert len(values['copy_review_history_v4']) == 1
+
+
+def test_terminal_visual_no_missing_credentials_never_resumes(monkeypatch):
+    main = _load_main(monkeypatch)
+    import src.review.terminal as terminal
+    monkeypatch.setattr(terminal, 'prepare_review', lambda *_: {
+        'preview_uri': 'file:///verified/index.html', 'binding': {'hash': 'ok'},
+        'aesthetic': {'passed': True, 'issues': []}})
+    monkeypatch.setattr(terminal, 'build_resume_response', lambda *_: {
+        'intent': {'action': 'REQUEST_REVISION', 'feedback': '改'}, 'terminal_binding': {'hash': 'ok'}})
+    answers = iter(['NO', '改'])
+    output = []
+    def missing(*_):
+        raise ValueError('Missing model credentials: GEMINI_API_KEY')
+    assert main.collect_v4_terminal_review({}, 'v4_human_review', input_fn=lambda _: next(answers),
+        output_fn=output.append, interactive=True, credential_preflight=missing) is None
+    assert any('GEMINI_API_KEY' in line for line in output)
+
+
+def test_terminal_feedback_validation_reprompts(monkeypatch):
+    main = _load_main(monkeypatch)
+    import src.review.terminal as terminal
+    info = {'preview_uri': 'file:///verified/index.html', 'binding': {'hash': 'ok'},
+            'aesthetic': {'passed': True, 'issues': []}}
+    monkeypatch.setattr(terminal, 'prepare_review', lambda *_: info)
+    monkeypatch.setattr(terminal, 'build_resume_response', lambda _s, _k, _a, feedback, _b: {
+        'intent': {'action': 'REQUEST_REVISION', 'feedback': feedback}, 'terminal_binding': info['binding']})
+    answers = iter(['NO', '', 'NO', 'x' * 4001, 'NO', '改'])
+    output = []
+    response = main.collect_v4_terminal_review({}, 'v4_human_review', input_fn=lambda _: next(answers),
+        output_fn=output.append, interactive=True)
+    assert response['intent']['feedback'] == '改'
+    assert any('不能为空' in line for line in output)
+    assert any('审核无法继续' in line for line in output)
+
+
+def test_v4_shared_content_nodes_receive_full_v4_state():
+    from langgraph.checkpoint.memory import MemorySaver
+    from src.graph_v4 import create_graph_v4
+    from src.schemas.v4.agent_state import AgentStateV4
+    graph = create_graph_v4(checkpointer=MemorySaver())
+    for name in ('r2_compliance', 'decision_engine', 'hashtag', 'assembler'):
+        assert graph.builder.nodes[name].input_schema is AgentStateV4
+
+
+def test_review_binding_stays_set_until_review_node_succeeds(monkeypatch):
+    main = _load_main(monkeypatch)
+    class Event:
+        value = {'kind': 'v4_copy_review'}
+    class FakeGraph:
+        def stream(self, command, **_):
+            if command is None:
+                yield {'__interrupt__': [Event()]}
+            else:
+                raise ValueError('stale binding')
+        def get_state(self, _):
+            return SimpleNamespace(values={})
+    monkeypatch.setattr(main, 'collect_v4_terminal_review', lambda *_a, **_k: {'answer': 'YES'})
+    bound = {'bound': False}
+    with pytest.raises(ValueError, match='stale binding'):
+        main.stream_graph_until_stop(FakeGraph(), None, {}, review_input_state=bound, interactive=True)
+    assert bound['bound'] is True
+
+
+def test_terminal_visual_rejection_after_exhaustion_starts_new_round(monkeypatch, tmp_path):
+    from src.nodes.v4 import human_review
+    from src.nodes.v4.manual_candidate import manual_candidate_node
+    from src.review.v4_decisions import _normalized_failures
+    from src.review.v4_workspace import build_review_workspace
+    from src.schemas.v4.review import HumanReviewIntentV4
+    from src.visual_design.v4.revisions import route_revision, append_revision_event
+    from tests.review.test_v4_decisions import _failed_inputs
+    from tests.review.test_v4_workspace import _inputs
+    from tests.nodes.v4.test_human_review import _state
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.graph import START, END, StateGraph
+    from src.schemas.v4.agent_state import AgentStateV4
+    main = _load_main(monkeypatch)
+    inputs = _failed_inputs(tmp_path / 'world')
+    workspace = build_review_workspace(inputs)
+    ident = inputs.artifact_paths.identity
+    failures = _normalized_failures(HumanReviewIntentV4(action='REQUEST_REVISION', feedback='调整排版'), inputs, ())
+    history = ()
+    for number in (2, 3):
+        request = route_revision(failures, history, candidate_id=ident.candidate_id,
+                                 prior_revision_id=history[-1].revision_id if history else None,
+                                 page_brief_set=inputs.page_brief_set, carousel_design_plan=inputs.carousel_design_plan)
+        history += (append_revision_event(request, failures, candidate_id=ident.candidate_id,
+                    revision_id=f'revision-{number}', page_brief_set=inputs.page_brief_set,
+                    carousel_design_plan=inputs.carousel_design_plan),)
+    def fields(world, ws):
+        result = {'artifact_paths': world.artifact_paths, 'review_workspace_v4': ws,
+                  'review_workspace_reference_v4': ws.reference,
+                  'carousel_design_plan_v4': world.carousel_design_plan,
+                  'design_plan_qa_result_v4': world.design_plan_qa, 'render_manifest_v4': world.render_manifest,
+                  'render_qa_result_v4': world.render_qa, 'visual_critique_v4': world.visual_critique,
+                  'semantic_qa_result': world.design_plan_qa.semantic_qa}
+        for name in ('content_lock', 'content_atom_set', 'semantic_content_model', 'carousel_narrative',
+                     'page_brief_set', 'visual_direction_plan', 'asset_manifest', 'asset_resolution_result'):
+            result[name] = getattr(world, name)
+        return result
+    state = {**_state(inputs, workspace), **fields(inputs, workspace), 'run_id': ident.run_id,
+             'candidate_id': ident.candidate_id, 'revision_id': ident.revision_id, 'revision': 1,
+             'revision_history_v4': history}
+    def regenerate(s):
+        new = _inputs(tmp_path / 'new-world', run_id=ident.run_id, candidate_id=s['candidate_id'])
+        return fields(new, build_review_workspace(new))
+    builder = StateGraph(AgentStateV4)
+    builder.add_node('human_review', human_review.human_review_node)
+    builder.add_node('manual_candidate', manual_candidate_node)
+    builder.add_node('regenerate', regenerate)
+    builder.add_edge(START, 'human_review')
+    builder.add_conditional_edges('human_review', lambda s: 'manual_candidate' if s.get('manual_candidate_requested_v4') else 'end',
+                                  {'manual_candidate': 'manual_candidate', 'end': END})
+    builder.add_edge('manual_candidate', 'regenerate')
+    builder.add_edge('regenerate', 'human_review')
+    graph = builder.compile(checkpointer=MemorySaver())
+    config = {'configurable': {'thread_id': ident.run_id}}
+    answers = iter(['NO', '调整排版', 'YES'])
+    monkeypatch.setattr(main, 'export_completed_publish_package', lambda *_: True)
+    assert main.stream_graph_until_stop(graph, state, config, input_fn=lambda _: next(answers), interactive=True) is True
+    result = graph.get_state(config).values
+    assert result['candidate_id'] != ident.candidate_id
+    assert len(result['manual_review_history_v4'][0]['revision_history']) == 2
+    assert result['human_review_decision_reference_v4']
+
+
+def test_explicit_reference_resume_carries_provider_backfill(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    path = tmp_path / 'runs.sqlite'
+    registry = RunRegistry(path)
+    run = registry.create_run('reference-backfill', execution_state='WAITING_HUMAN')
+    registry.close()
+    state = SimpleNamespace(values={'publish_package': {'title': '标题'}}, next=('human_review',))
+    monkeypatch.setattr(main, 'RUN_REGISTRY_PATH', path)
+    monkeypatch.setattr(main, '_create_v4_graph', lambda: SimpleNamespace(get_state=lambda _: state))
+    monkeypatch.setattr(main, '_read_v4_review_reference', lambda _: SimpleNamespace(model_dump=lambda **_: {}))
+    monkeypatch.setattr(main, 'run_v4_review_cli', lambda *_a, **_k: SimpleNamespace(action='VISIBLE_COPY_EDIT'))
+    captured = []
+    monkeypatch.setattr(main, 'stream_graph_until_stop', lambda _g, command, *_a, **_k: captured.append(command) or None)
+    monkeypatch.setattr(sys, 'argv', ['main.py', '--resume', run.thread_id, '--review-provider', 'gemini', '--review-reference', 'ref.json'])
+    main.main()
+    assert captured[0].update['review_provider'] == 'gemini'
+
+
+def test_full_v4_terminal_visual_no_restarts_exhausted_candidate(monkeypatch, tmp_path):
+    from tests.integration.v4_harness import V4Harness
+    from src.nodes.v4 import copy_review
+    from src.review.terminal import prepare_review, build_resume_response
+    monkeypatch.setattr(copy_review, 'COPY_REVIEW_ROOT', tmp_path / 'copy')
+    harness = V4Harness(monkeypatch, tmp_path)
+    harness._install_stubs(critic_passes=False)
+    main = _load_main(monkeypatch)
+    graph = harness.build()
+    config = harness.config()
+    state = harness.initial_state('shadow')
+    state['copy_review_required_v4'] = True
+    copy_review.materialize_copy_preview(state)
+    info = prepare_review(state, 'v4_copy_review')
+    state.update(copy_review.apply_copy_response(state, build_resume_response(
+        state, 'v4_copy_review', 'YES', '', info['binding'])))
+    original_approval = state['copy_review_approval_v4']
+    first = graph.invoke(state, config)
+    assert graph.get_state(config).next == ('human_review',)
+    old = graph.get_state(config).values
+    assert len(old['revision_history_v4']) == 2
+    old_candidate = old['candidate_id']
+    from urllib.parse import unquote, urlparse
+    old_path = Path(unquote(urlparse(prepare_review(old, 'v4_human_review')['preview_uri']).path))
+    old_bytes = old_path.read_bytes()
+    answers = iter(['NO', '调整页面节奏', 'YES'])
+    monkeypatch.setattr(main, 'export_completed_publish_package', lambda *_: True)
+    assert main.stream_graph_until_stop(graph, None, config, input_fn=lambda _: next(answers), interactive=True) is True
+    final = graph.get_state(config).values
+    assert final['candidate_id'] != old_candidate
+    assert harness.inputs.artifact_paths.identity.candidate_id == final['candidate_id']
+    assert len(final['manual_review_history_v4'][0]['revision_history']) == 2
+    assert final['copy_review_approval_v4'] == original_approval
+    assert copy_review.verify_copy_approval(final)
+    assert old_path.read_bytes() == old_bytes
+    assert final['human_review_decision_reference_v4']
+
+
+def test_stale_terminal_preview_stays_waiting_without_decision(monkeypatch, tmp_path):
+    main = _load_main(monkeypatch)
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.graph import START, END, StateGraph
+    from src.schemas.v4.agent_state import AgentStateV4
+    from src.nodes.v4 import copy_review
+    monkeypatch.setattr(copy_review, 'COPY_REVIEW_ROOT', tmp_path / 'copy')
+    builder = StateGraph(AgentStateV4)
+    builder.add_node('copy_review', copy_review.copy_review_node)
+    builder.add_edge(START, 'copy_review')
+    builder.add_edge('copy_review', END)
+    graph = builder.compile(checkpointer=MemorySaver())
+    config = {'configurable': {'thread_id': 'copy'}}
+    state = {'run_id': 'copy', 'candidate_id': 'candidate-1', 'revision_id': 'revision-1',
+             'run_mode': 'production', 'publish_package': {'title': '标题', 'cover_copy': '封面',
+             'content': '正文', 'hashtags': ['护肤']}}
+    graph.invoke(state, config)
+    from src.review.terminal import prepare_review
+    preview = prepare_review(graph.get_state(config).values, 'v4_copy_review')['preview_uri']
+    from urllib.parse import unquote, urlparse
+    Path(unquote(urlparse(preview).path)).write_text('tampered', encoding='utf-8')
+    output = []
+    assert main.stream_graph_until_stop(graph, None, config, interactive=True,
+        input_fn=lambda _: pytest.fail('stale preview must not prompt'), output_fn=output.append) is None
+    assert graph.get_state(config).next == ('copy_review',)
+    assert not graph.get_state(config).values.get('copy_review_approval_v4')
+    assert any('验证失败' in line for line in output)
+
+
+def test_copy_no_preflight_needs_only_content_and_review_keys(monkeypatch):
+    main = _load_main(monkeypatch, validate_credentials=True)
+    monkeypatch.setenv('ZHIPUAI_API_KEY', 'test')
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'test')
+    monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+    main.validate_terminal_review_credentials('v4_copy_review', 'NO', ('glm', 'deepseek'))
+    with pytest.raises(ValueError, match='GEMINI_API_KEY'):
+        main.validate_terminal_review_credentials('v4_human_review', 'NO', ('glm', 'deepseek'))
+
+
+@pytest.mark.parametrize('legacy_schema', [True, False], ids=['legacy-schema-reproducer', 'production-v4-schema'])
+def test_production_factory_copy_no_reenters_real_content_chain(monkeypatch, tmp_path, legacy_schema):
+    """The factory's registered input schema must preserve manual-copy state."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from src import graph_v4
+    from src.editorial_carousel.graph_common import add_content_chain
+    from src.nodes.v4 import copy_review, copy_reviser
+    from src.nodes import node_i_r2_compliance as r2, node_j_decision_engine as decision
+    from src.nodes import node_k_hashtag_seo as hashtag, node_o_assembler as assembler
+    from tests.nodes.test_publish_metadata import _assembler_state
+    from tests.dynamic_visual.golden_fixtures import all_case_ids, load_case, _build_r2_output
+    from src.schemas.topic import TopicItem
+
+    monkeypatch.setattr(copy_review, 'COPY_REVIEW_ROOT', tmp_path / 'copy')
+    previous = _build_r2_output(load_case(all_case_ids()[0]))
+    previous.revision_meta = previous.revision_meta.model_copy(update={'round': 3})
+    monkeypatch.setattr(copy_reviser, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: {
+        'title': '新标题', 'cover_copy': '新封面', 'content': '新正文', 'hashtags': ['新标签']}))
+    captured = []
+    monkeypatch.setattr(r2, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(r2, 'serialize_prompt_value', lambda value: captured.append(value) or str(value))
+    edited = previous.model_copy(deep=True)
+    edited.content_snapshot = edited.content_snapshot.model_copy(update={
+        'revised_title': '新标题', 'revised_md': '新正文', 'best_cover_copy': '新封面'})
+    monkeypatch.setattr(r2, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: edited.model_dump()))
+    base = _assembler_state(focus_keyword='', focus_keyword_cli_present=False)['final_content']
+    monkeypatch.setattr(decision, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(decision, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: {
+        'next_node': 'HASHTAG_SEO', 'normalized_input': {'hashtag_input': base.model_dump()}}))
+    monkeypatch.setattr(hashtag, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(hashtag, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: {'hashtags': ['旧标签']}))
+    monkeypatch.setattr(assembler, 'compose_prompt_for_state', lambda *_: 'test')
+    monkeypatch.setattr(assembler, 'get_model', lambda *_: SimpleNamespace(execute=lambda _: {'images': [], 'hashtags': ['旧标签'], 'notes': []}))
+    if legacy_schema:
+        def legacy_chain(builder, *, set_entry_point, input_schema):
+            add_content_chain(builder, set_entry_point=set_entry_point)
+        monkeypatch.setattr(graph_v4, 'add_content_chain', legacy_chain)
+    graph = graph_v4.create_graph_v4(checkpointer=MemorySaver())
+    main = _load_main(monkeypatch)
+    snap = previous.content_snapshot
+    state = {'run_id': 'copy', 'candidate_id': 'candidate-1', 'revision_id': 'revision-1',
+             'revision': 1, 'run_mode': 'production', 'copy_review_required_v4': True,
+             'r2_output': previous, 'selected_narrative_plan': snap.narrative_plan,
+             'decision_output': {'normalized_input': {'r2_input': None}},
+             'publish_package': {'title': '原标题', 'cover_copy': '封面', 'content': '正文', 'hashtags': ['护肤']},
+             'trends': [TopicItem.model_construct(topic_id=snap.topic_id, topic=snap.topic,
+                         domain='beauty', subdomain='skincare', content_intent='how_to', risk_level='low',
+                         risk_flags=[], content_contract={'content_job': 'compare_and_choose'})],
+             'scores': [{'topic_id': snap.topic_id, 'angle_id': snap.angle_id, 'narrative_plan': snap.narrative_plan}]}
+    config = {'configurable': {'thread_id': 'copy'}}
+    graph.update_state(config, state, as_node='assembler')
+    answers = iter(['NO', '请修改'])
+    def input_fn(_):
+        return next(answers, '') or (_ for _ in ()).throw(EOFError())
+    if legacy_schema:
+        from pydantic import ValidationError
+        with pytest.raises(ValidationError, match="NarrativePlan"):
+            main.stream_graph_until_stop(graph, None, config, input_fn=input_fn, interactive=True)
+        # Legacy input filtering loses the manual R2 copy and budget.
+        assert not any(getattr(getattr(value, 'content_snapshot', None), 'revised_title', None) == '新标题'
+                       for value in captured)
+        return
+    assert main.stream_graph_until_stop(graph, None, config, input_fn=input_fn, interactive=True) is None
+    result = graph.get_state(config)
+    assert result.next == ('copy_review',)
+    actual_r2 = next(value for value in captured if getattr(value, 'content_snapshot', None))
+    assert actual_r2.content_snapshot.revised_title == '新标题'
+    assert actual_r2.content_snapshot.revised_md == '新正文'
+    assert actual_r2.revision_meta.round == 0
+    assert result.values['publish_package']['title'] == '新标题'
+    assert result.values['publish_package']['content'] == '新正文'
+    assert result.values['publish_package']['hashtags'] == ['新标签']
+    assert len(result.values['copy_review_history_v4']) == 1
+    from src.review.terminal import prepare_review
+    preview = prepare_review(result.values, 'v4_copy_review')
+    assert preview['binding']['round'] == 1
+    old_decision = result.values['copy_review_history_v4'][0]['decision']
+    assert old_decision['answer'] == 'NO'
+    assert copy_review.verify_copy_decision(state, old_decision, 'NO')
+    assert preview['binding']['candidate_id'] != 'candidate-1'

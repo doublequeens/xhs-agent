@@ -29,6 +29,8 @@ from .visual_director import VisualDirectionPlan
 from .narrative import NarrativePlan
 
 class AgentState(TypedDict):
+    content_provider: NotRequired[str]
+    review_provider: NotRequired[str]
     trends_num: int
     interactive: Optional[bool]
     creator_profile: NotRequired[Optional[CreatorProfile]]

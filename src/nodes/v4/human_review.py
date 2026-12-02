@@ -12,6 +12,7 @@ from src.review.v4_decisions import (
     HumanReviewDecisionError,
     route_after_human_review_v4,
     resume_human_review_decision,
+    resume_identical_terminal_intent,
     submit_human_review_intent,
 )
 from src.review.v4_workspace import (
@@ -242,12 +243,22 @@ def human_review_node(
     validate_review_workspace_inputs(inputs)
     rendered_assets = read_rendered_asset_evidence(inputs)
     resume = interrupt(_interrupt_payload(inputs, workspace, rendered_assets))
+    from src.nodes.v4.revision import _canonical
+    from src.schemas.v4.revision import RevisionEventV4
+
+    history = tuple(_canonical(event, RevisionEventV4, "revision event")
+                    for event in (state.get("revision_history_v4") or ()))
+    if isinstance(resume, Mapping) and "terminal_binding" in resume:
+        from src.review.terminal import prepare_review
+
+        if resume["terminal_binding"] != prepare_review(state, "v4_human_review")["binding"]:
+            raise HumanReviewDecisionError("terminal review preview binding is stale")
     if isinstance(resume, Mapping) and "review_reference" in resume:
         result: HumanReviewActionResultV4 = resume_human_review_decision(
             workspace,
             inputs,
             resume["review_reference"],
-            revision_history=state.get("revision_history_v4", ()),
+            revision_history=history,
             current_package=state.get("publish_package"),
         )
         return dict(result.state_patch)
@@ -262,16 +273,23 @@ def human_review_node(
         intent = raw_intent
     else:
         raise HumanReviewDecisionError("v4 Human Review resume payload must be a mapping")
-    result: HumanReviewActionResultV4 = submit_human_review_intent(
-        workspace,
-        inputs,
-        intent,
-        revision_history=state.get("revision_history_v4", ()),
-        clock=clock,
-        decision_id_factory=decision_id_factory,
-        current_package=state.get("publish_package"),
-    )
-    return dict(result.state_patch)
+    manual = isinstance(resume, Mapping) and "terminal_binding" in resume and intent.get("action") == "REQUEST_REVISION"
+    result = None
+    if isinstance(resume, Mapping) and "terminal_binding" in resume:
+        result = resume_identical_terminal_intent(
+            workspace, inputs, intent, revision_history=history,
+            current_package=state.get("publish_package"), manual_candidate=manual,
+        )
+    if result is None:
+        result = submit_human_review_intent(
+            workspace, inputs, intent, revision_history=history,
+            clock=clock, decision_id_factory=decision_id_factory,
+            current_package=state.get("publish_package"), manual_candidate=manual,
+        )
+    patch = dict(result.state_patch)
+    if isinstance(resume, Mapping) and "terminal_binding" in resume and intent.get("action") == "REQUEST_REVISION":
+        patch["manual_candidate_requested_v4"] = True
+    return patch
 
 
 v4_human_review_node = human_review_node

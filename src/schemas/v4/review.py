@@ -242,7 +242,8 @@ class HumanReviewIntentV4(_FrozenReviewV4):
     @classmethod
     def intent_text(cls, value: str | None, info) -> str | None:
         limits = {"rationale": 1000, "feedback": 4000, "visible_copy_payload": 20000}
-        return _text(value, info.field_name, max_length=limits[info.field_name], min_length=2)
+        return _text(value, info.field_name, max_length=limits[info.field_name],
+                     min_length=1 if info.field_name == "feedback" else 2)
 
     @field_validator("asset_ids")
     @classmethod
@@ -331,7 +332,7 @@ class HumanReviewDecisionV4(_FrozenReviewV4):
     @field_validator("rationale")
     @classmethod
     def decision_text(cls, value: str | None) -> str | None:
-        return _text(value, "rationale", max_length=4000, min_length=2)
+        return _text(value, "rationale", max_length=4000, min_length=1)
 
     @field_validator("content_lock_sha256", "asset_manifest_sha256", "carousel_design_plan_sha256",
                      "design_plan_qa_sha256", "render_manifest_sha256", "render_qa_sha256",

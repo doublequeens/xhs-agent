@@ -70,7 +70,25 @@ def adapt_asset_directive_v4(value: AssetDirectiveV4 | dict[str, Any]) -> AssetD
     else:
         preferred = _provider_source(directive.preferred_source)
         if directive.fallback_source in _COMPOSITE_SOURCE_MAP:
-            raise ValueError("ambiguous composite fallback for v4 asset source")
+            # Run 2026-09-22T0226: the authoring model emitted a composite
+            # source as a fallback_source; failing here killed the run at
+            # asset resolution. A composite used as a fallback
+            # deterministically resolves to its final leg — the composite's
+            # own fallback — never a crash.
+            fallback = _COMPOSITE_SOURCE_MAP[directive.fallback_source][1]
+            return AssetDirective(
+                directive_id=directive.directive_id,
+                page_id=directive.page_id,
+                role=directive.role,
+                required=directive.required,
+                preferred_source=preferred,
+                fallback_source=fallback,
+                query_or_prompt=directive.query_or_prompt,
+                negative_constraints=tuple(directive.negative_constraints),
+                orientation=directive.orientation,
+                min_width=directive.min_width,
+                min_height=directive.min_height,
+            )
         fallback = _provider_source(directive.fallback_source, fallback=True)
     return AssetDirective(
         directive_id=directive.directive_id,

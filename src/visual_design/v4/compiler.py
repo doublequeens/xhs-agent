@@ -327,13 +327,14 @@ class CompilerContextV4:
         role = self.fragments[ref].semantic_role
         if role in {"title", "cover", "heading"}:
             return "display"
-        if role in {"note", "caption"}:
-            return "caption"
         # Q2's heading-hierarchy metric requires one measurable heading per
         # page. Content pages whose fragments are all body-class semantic
         # roles (run 47 restart: all-paragraph pages) promote their FIRST
         # placement to display typography — a visual anchor decision only;
-        # the semantic contract and its Q0 hash stay untouched.
+        # the semantic contract and its Q0 hash stay untouched. Run
+        # 2026-09-23T0248 (page-8/9): a note/caption first placement must
+        # take the same promotion (the caption branch used to return first
+        # and leave the page with no measurable heading at all).
         placements = self.program.fragment_placements
         if placements and ref == placements[0].fragment_ref and not any(
             self.fragments[item.fragment_ref].semantic_role
@@ -342,6 +343,8 @@ class CompilerContextV4:
             if item.fragment_ref in self.fragments
         ):
             return "display"
+        if role in {"note", "caption"}:
+            return "caption"
         return "body"
 
     def _next_id(self, kind: str, ref: str | None = None) -> str:
@@ -443,6 +446,11 @@ class CompilerContextV4:
         floor = self.inputs.min_body_font_px
         return tuple(size for size in (40, 36, 32, 28, 24) if size >= floor)
 
+    # Q2's typed line-length policy caps readable line width at 900px; text
+    # lanes measure against the ink width, so wrapping the box at 880px keeps
+    # every rendered line inside the threshold with a small safety gap.
+    MAX_TEXT_LANE_WIDTH_V4 = 880.0
+
     def fit_text(
         self,
         ref: str,
@@ -461,7 +469,59 @@ class CompilerContextV4:
                 ref=ref,
                 evidence="invalid text region geometry",
             )
-        for size in (ladder if ladder is not None else self._font_ladder(role)):
+        primary_ladder = ladder if ladder is not None else self._font_ladder(role)
+        if not primary_ladder:
+            raise LayoutCompilationError(
+                "TYPOGRAPHY_CONSTRAINT_CONFLICT",
+                page_id=self.page_id,
+                region_id=region_id,
+                ref=ref,
+                evidence="minimum font floor has no legal face size",
+            )
+        # Run 2026-09-21T1328 (page_8): the all-paragraph display promotion
+        # (run 47 anchor rule) promoted a 58-char closing CTA into a display
+        # ladder that can never fit it, killing the page as DENSITY_EXCEEDED
+        # and exhausting the revision budget. The promotion is a visual
+        # anchor decision only — for body-class fragments whose intrinsic
+        # role is not display, retry the body ladder before failing.
+        ladders: list[tuple[int, ...]] = [primary_ladder]
+        if (
+            ladder is None
+            and role == "display"
+            and self.fragments[ref].semantic_role not in {"title", "cover", "heading"}
+        ):
+            body_ladder = self._font_ladder("body")
+            if body_ladder:
+                ladders.append(body_ladder)
+        for current_ladder in ladders:
+            result = self._fit_with_ladder(
+                ref,
+                ladder=current_ladder,
+                width=width,
+                max_height=max_height,
+                region_id=region_id,
+            )
+            if result is not None:
+                return result
+        raise LayoutCompilationError(
+            "DENSITY_EXCEEDED",
+            page_id=self.page_id,
+            region_id=region_id,
+            ref=ref,
+            evidence="text cannot fit above the minimum font floor",
+        )
+
+    def _fit_with_ladder(
+        self,
+        ref: str,
+        *,
+        ladder: tuple[int, ...],
+        width: float,
+        max_height: float,
+        region_id: str,
+    ) -> tuple[int, TextMeasurementV4] | None:
+        role = self.role_for_fragment(ref)
+        for size in ladder:
             try:
                 measurement = measure_text_v4(
                     self.fragment_text(ref),
@@ -510,22 +570,7 @@ class CompilerContextV4:
                 if role == "display":
                     self._chosen_display_size = size
                 return size, measurement
-        effective_ladder = ladder if ladder is not None else self._font_ladder(role)
-        if not self._font_ladder(role):
-            raise LayoutCompilationError(
-                "TYPOGRAPHY_CONSTRAINT_CONFLICT",
-                page_id=self.page_id,
-                region_id=region_id,
-                ref=ref,
-                evidence="minimum font floor has no legal face size",
-            )
-        raise LayoutCompilationError(
-            "DENSITY_EXCEEDED",
-            page_id=self.page_id,
-            region_id=region_id,
-            ref=ref,
-            evidence="text cannot fit above the minimum font floor",
-        )
+        return None
 
     # Q2's typed line-length policy caps readable line width at 900px; text
     # lanes measure against the ink width, so wrapping the box at 880px keeps
@@ -568,7 +613,11 @@ class CompilerContextV4:
             width=width,
             max_height=height,
             region_id=region_id,
-            ladder=ladder,
+            # Body/caption lanes are hierarchy-capped against the chosen
+            # display size and must stay explicit; display/heading lanes are
+            # derived inside fit_text so the promotion fallback (run
+            # 2026-09-21T1328) can engage there.
+            ladder=ladder if role in {"body", "caption"} else None,
         )
         element_id = self._next_id("text", ref)
         box = self._safe_box(

@@ -53,6 +53,12 @@ requirements, not suggestions:
    page's first preferred composition must accept that density level, the
    beat's task kind, and the derived page role — check the supplied
    `family_constraints` before choosing.
+10. Re-validate the WHOLE set before responding — especially on a repair
+   re-entry. Fixing the flagged pages is not enough: walk EVERY page through
+   rules 1-9 again (ownership union, beat mirroring, task-kind roles,
+   budget fit, envelope fit, adjacent alternation) and only then emit. A
+   repair that moves fragments must re-check the receiving page's budget;
+   a page that gains fragments must still satisfy rules 3, 6, 7 and 9.
 
 Page briefs may choose only these candidate composition IDs:
 

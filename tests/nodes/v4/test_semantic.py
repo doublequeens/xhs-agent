@@ -226,3 +226,72 @@ def test_semantic_route_rejects_self_consistent_qa_from_an_old_revision():
     }
 
     assert route_after_semantic_qa(stale_state) == "semantic_modeling"
+
+
+def test_build_model_repairs_invalid_and_gapped_explicit_bounds():
+    """Run 2026-09-22T1409: explicit provider slice bounds came back
+    out-of-range and gapped; the REBUILD_SEMANTIC re-entry repeated the same
+    arithmetic and the candidate died. Bounds are pure arithmetic over the
+    locked atom text (exact_text is always sliced locally), so clamping,
+    overlap truncation, and gap filling are deterministic constraint
+    satisfaction — Q0 coverage must hold by construction afterwards."""
+    from src.nodes.v4.semantic import _build_model
+    from src.schemas.v4.semantic import (
+        SemanticModelingDraftFragmentV4,
+        SemanticModelingDraftV4,
+    )
+    from src.schemas.v4.content import ContentAtomSetV4, ContentAtomV4, canonical_sha256_v4
+    from src.visual_design.v4.semantic_qa import evaluate_semantic_model
+
+    text_a = "零一二三四五六七八九"
+    text_b = "甲乙丙丁戊己庚辛"
+    atoms = []
+    for atom_id, text in (("atom-a", text_a), ("atom-b", text_b)):
+        payload = {
+            "atom_id": atom_id,
+            "source_unit_id": f"unit-{atom_id}",
+            "source_projection_sha256": "1" * 64,
+            "source_field": "content",
+            "raw_start": 0,
+            "raw_end": len(text),
+            "raw_slice_sha256": "2" * 64,
+            "text": text,
+            "role": "paragraph",
+        }
+        atoms.append(ContentAtomV4(**payload, sha256=canonical_sha256_v4(payload)))
+    atom_payload = {"projection_sha256": "1" * 64, "atoms": tuple(atoms)}
+    atom_set = ContentAtomSetV4(**atom_payload, canonical_sha256=canonical_sha256_v4(atom_payload))
+
+    draft = SemanticModelingDraftV4(
+        fragments=(
+            # Out-of-range end on atom-a and a trailing gap.
+            SemanticModelingDraftFragmentV4(
+                fragment_id="f-a1", source_atom_id="atom-a",
+                start=0, end=99, semantic_role="paragraph",
+            ),
+            # Interior gap plus overlap on atom-b.
+            SemanticModelingDraftFragmentV4(
+                fragment_id="f-b1", source_atom_id="atom-b",
+                start=2, end=5, semantic_role="paragraph",
+            ),
+            SemanticModelingDraftFragmentV4(
+                fragment_id="f-b2", source_atom_id="atom-b",
+                start=4, end=6, semantic_role="paragraph",
+            ),
+        ),
+        groups=(),
+    )
+
+    model = _build_model(atom_set, draft)
+    result = evaluate_semantic_model(atom_set, model)
+    assert result.passed, [(i.code, i.location) for i in result.issues]
+
+    by_atom = {}
+    for fragment in model.fragments:
+        by_atom.setdefault(fragment.source_atom_id, []).append(fragment)
+    # atom-a fully covered with exact text.
+    covered_a = "".join(f.exact_text for f in by_atom["atom-a"])
+    assert covered_a == text_a
+    # atom-b fully covered: gap filled, overlap truncated, order preserved.
+    covered_b = "".join(f.exact_text for f in by_atom["atom-b"])
+    assert covered_b == text_b

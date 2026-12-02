@@ -18,6 +18,7 @@ from src.schemas.v4.semantic import (
     SemanticContentModelV4,
     SemanticFragmentV4,
     SemanticGroupV4,
+    SemanticModelingDraftFragmentV4,
     SemanticModelingDraftV4,
     SemanticQAResultV4,
 )
@@ -241,6 +242,85 @@ def _build_model(
         )
         decorated.append((order_key, position, fragment, start, end))
     decorated.sort(key=lambda item: (item[0], item[1]))
+
+    # Run 2026-09-22T1409: explicit provider bounds came back out-of-range
+    # and gapped, and the REBUILD_SEMANTIC re-entry repeated the same slices
+    # until the candidate died. Bounds are pure arithmetic over the locked
+    # atom text (exact_text is ALWAYS sliced locally, never provider text),
+    # so repairing them is deterministic constraint satisfaction in the
+    # same family as the role clamp above: clamp into the atom, drop empty
+    # spans, sort, resolve overlaps by truncation, and fill gaps by
+    # extending neighbours. Coverage and bounds then hold by construction.
+    clamped: list[tuple[tuple[int, int, int, str], int, Any, int, int]] = []
+    for item in decorated:
+        order_key, position, fragment, start, end = item
+        atom = atoms.get(fragment.source_atom_id)
+        if atom is None:
+            clamped.append(item)
+            continue
+        length = len(atom.text)
+        start = max(0, min(start, length))
+        end = max(start, min(end, length))
+        if end > start:
+            clamped.append((order_key, position, fragment, start, end))
+
+    per_atom: dict[str, list[tuple[tuple[int, int, int, str], int, Any, int, int]]] = {}
+    for item in clamped:
+        per_atom.setdefault(item[2].source_atom_id, []).append(item)
+    # Atoms the provider skipped entirely (run 2026-09-22T1409 fixture:
+    # COVERAGE_MISSING on untouched atoms) also derive one whole-atom
+    # fragment locally — same fallback as the omitted-bounds path.
+    for atom_id in atom_order:
+        per_atom.setdefault(atom_id, [])
+
+    gapless: list[tuple[tuple[int, int, int, str], int, Any, int, int]] = []
+    for atom_id, items in per_atom.items():
+        atom = atoms[atom_id]
+        length = len(atom.text)
+        # Fill a leading gap by pulling the first fragment back to 0.
+        if items and items[0][3] > 0:
+            order_key, position, fragment, start, end = items[0]
+            items[0] = (order_key, position, fragment, 0, end)
+        # Resolve overlaps by truncation and fill interior gaps by extension.
+        for index in range(1, len(items)):
+            prev = items[index - 1]
+            order_key, position, fragment, start, end = items[index]
+            if start < prev[4]:
+                start = prev[4]
+                end = max(start, end)
+                items[index] = (order_key, position, fragment, start, end)
+            elif start > prev[4]:
+                p_order, p_position, p_fragment, p_start, p_end = prev
+                items[index - 1] = (p_order, p_position, p_fragment, p_start, start)
+        # Drop fragments fully consumed by overlap truncation.
+        items = [item for item in items if item[4] > item[3]]
+        # Fill the trailing gap by extending the last fragment to atom end.
+        if items and items[-1][4] < length:
+            order_key, position, fragment, start, end = items[-1]
+            items[-1] = (order_key, position, fragment, start, length)
+        # Atoms whose every slice collapsed to empty fall back to one
+        # whole-atom fragment so coverage still holds.
+        if not items:
+            whole = SemanticModelingDraftFragmentV4(
+                fragment_id=f"{atom_id}-whole",
+                source_atom_id=atom_id,
+                start=0,
+                end=length,
+                semantic_role=atom.role if atom.role in _ROLE_COMPATIBILITY.get(atom.role, set()) else "paragraph",
+            )
+            items = [
+                (
+                    (atom_order.get(atom_id, len(atom_order)), 0, length, whole.fragment_id),
+                    -1,
+                    whole,
+                    0,
+                    length,
+                )
+            ]
+        gapless.extend(items)
+    gapless.sort(key=lambda item: (item[0], item[1]))
+    decorated = gapless
+
     fragments = tuple(
         SemanticFragmentV4(
             fragment_id=fragment.fragment_id,

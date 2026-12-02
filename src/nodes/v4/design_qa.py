@@ -187,10 +187,12 @@ def aggregate_design_qa(
             page_brief_set=page_set,
             semantic_content_model=semantic_model,
         )
-    except DesignMetricsInvariantError:
+    except DesignMetricsInvariantError as exc:
+        # Chain the original invariant: the wrapper's message alone hid the
+        # real cause in production diagnostics (run 2026-09-22T1610).
         raise DesignPlanQAInvariantError(
-            "Q2 source-bound metric evidence is stale or structurally invalid"
-        ) from None
+            f"Q2 source-bound metric evidence is stale or structurally invalid: {exc}"
+        ) from exc
     if len(checked_metrics) != len(plan.pages):
         raise DesignPlanQAInvariantError("Q2 evaluator did not cover every compiled page exactly once")
     for metric, plan_page in zip(checked_metrics, plan.pages):

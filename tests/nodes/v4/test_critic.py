@@ -35,7 +35,8 @@ def test_v4_critic_rejects_missing_q3_before_gateway():
     assert gateway.calls == 0
 
 
-def test_v4_critic_runs_q3_before_two_blind_evaluator_passes(tmp_path):
+@pytest.mark.parametrize("text_model, expected", [("text-model", "text-model"), (None, "critic-model")])
+def test_v4_critic_runs_q3_before_two_blind_evaluator_passes(tmp_path, text_model, expected):
     from tests.visual_design.v4.test_v4_render_qa import _world
     from src.nodes.v4.critic import aesthetic_critic_node
     from src.visual_design.v4.render_qa import evaluate_v4_render
@@ -44,7 +45,7 @@ def test_v4_critic_runs_q3_before_two_blind_evaluator_passes(tmp_path):
     q3 = evaluate_v4_render(**values)
 
     class Gateway:
-        provider_config = SimpleNamespace(model="critic-model")
+        provider_config = SimpleNamespace(model="critic-model", text_model=text_model)
 
         def __init__(self):
             self.calls = []
@@ -74,6 +75,8 @@ def test_v4_critic_runs_q3_before_two_blind_evaluator_passes(tmp_path):
     assert result["route"] == "human_review"
     assert [request.payload["pass_kind"] for request in gateway.calls] == ["page", "set"]
     assert result["visual_critique"].critic_independence == "degraded"
+    assert result["visual_critique"].authoring_model_identity is None
+    assert result["visual_critique"].evaluator_model_identity == expected
 
 
 def test_v4_critic_failed_page_routes_exact_normalized_aesthetic_failure(tmp_path):

@@ -5,6 +5,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from src.models import get_model
 from src.schemas import AgentState, HashTagOutput
 from src.prompts.composer import compose_prompt_for_state, serialize_prompt_value
+from src.utils import _get_value
 
 
 _HASHTAG_SEO_MAX_RETRIES = 3
@@ -23,6 +24,16 @@ def hashtag_node(state: AgentState) -> AgentState:
 
     decision_output = state["decision_output"]
     hashtag_input = decision_output.normalized_input.hashtag_input
+    if state.get("copy_revised_hashtags_v4") is not None or state.get("current_node") == "R2_COMPLIANCE":
+        snapshot = _get_value(state.get("r2_output"), "content_snapshot")
+        values = {
+            "final_title": _get_value(snapshot, "revised_title"),
+            "final_md": _get_value(snapshot, "revised_md"),
+            "best_cover_copy": _get_value(snapshot, "best_cover_copy"),
+        }
+        if any(not isinstance(value, str) or not value.strip() for value in values.values()):
+            raise ValueError("reviewed copy requires a complete R2 snapshot before hashtags")
+        hashtag_input = type(hashtag_input).model_validate({**hashtag_input.model_dump(), **values})
     domain_context = state.get("domain_context", {})
     content_policy = state.get("content_policy", {})
     

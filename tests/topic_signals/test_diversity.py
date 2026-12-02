@@ -88,3 +88,100 @@ def test_filter_topic_candidates_reports_real_signal_mix_metrics():
     assert [item.topic_id for item in selected] == ["tp_001", "tp_002"]
     assert metrics["timely_signal_ratio"] == 0.5
     assert metrics["evergreen_pain_ratio"] == 0.5
+
+
+class _StubTypesafe:
+    def __init__(self, answers_by_call=None, exc=None):
+        self.answers_by_call = list(answers_by_call or [])
+        self.exc = exc
+        self.calls = []
+
+    def evaluate(self, state, questions):
+        self.calls.append({"state": state, "questions": questions})
+        if self.exc is not None:
+            raise self.exc
+        if not self.answers_by_call:
+            raise AssertionError("stub client got an unexpected extra call")
+        return self.answers_by_call.pop(0)
+
+
+def _dup_answer(probability: float, count: int = 1):
+    return {f"dup_{i}": {"type": "noul", "noul": probability} for i in range(count)}
+
+
+def test_semantic_dedup_rejects_paraphrase_duplicate():
+    stub = _StubTypesafe(answers_by_call=[_dup_answer(0.93)])
+    selected, metrics = filter_topic_candidates(
+        [
+            _topic("tp_001", "油皮夏天怎么控油", "高温天"),
+            _topic("tp_002", "夏季油性肌肤出油对策", "通用生活场景", content_intent="how_to"),
+        ],
+        trends_num=2,
+        typesafe_client=stub,
+    )
+
+    assert [item.topic_id for item in selected] == ["tp_001"]
+    assert metrics["semantic_duplicate_rejects"] == 1
+    (call,) = stub.calls
+    assert call["state"]["candidate_topic"] == "夏季油性肌肤出油对策"
+    assert call["state"]["selected_topics"] == ["油皮夏天怎么控油"]
+    assert "selected_topics[0]" in call["questions"]["dup_0"]["instructions"]
+
+
+def test_semantic_dedup_keeps_distinct_topics():
+    stub = _StubTypesafe(answers_by_call=[_dup_answer(0.12)])
+    selected, metrics = filter_topic_candidates(
+        [
+            _topic("tp_001", "油皮夏天怎么控油", "高温天"),
+            _topic("tp_002", "敏感肌染发前注意事项", "通用生活场景", content_intent="how_to"),
+        ],
+        trends_num=2,
+        typesafe_client=stub,
+    )
+
+    assert [item.topic_id for item in selected] == ["tp_001", "tp_002"]
+    assert metrics["semantic_duplicate_rejects"] == 0
+
+
+def test_semantic_dedup_failure_keeps_candidate():
+    from src.tools.typesafe_client import TypeSafeError
+
+    stub = _StubTypesafe(exc=TypeSafeError("down"))
+    selected, metrics = filter_topic_candidates(
+        [
+            _topic("tp_001", "油皮夏天怎么控油", "高温天"),
+            _topic("tp_002", "夏季油性肌肤出油对策", "通用生活场景", content_intent="how_to"),
+        ],
+        trends_num=2,
+        typesafe_client=stub,
+    )
+
+    assert [item.topic_id for item in selected] == ["tp_001", "tp_002"]
+    assert metrics["semantic_duplicate_rejects"] == 0
+
+
+def test_semantic_dedup_skipped_for_first_candidate_without_client_calls():
+    stub = _StubTypesafe(answers_by_call=[])
+    selected, metrics = filter_topic_candidates(
+        [
+            _topic("tp_001", "高温天上班族补水提醒", "高温天"),
+            _topic("tp_002", "高温天上班族补水清单", "高温天"),
+        ],
+        trends_num=2,
+        typesafe_client=stub,
+    )
+
+    # The second candidate duplicates on char-similarity alone (fast path),
+    # so the API is never called.
+    assert [item.topic_id for item in selected] == ["tp_001"]
+    assert stub.calls == []
+    assert metrics["semantic_duplicate_rejects"] == 0
+
+
+def test_metrics_unchanged_without_client():
+    selected, metrics = filter_topic_candidates(
+        [_topic("tp_001", "油皮夏天怎么控油", "高温天")],
+        trends_num=1,
+    )
+
+    assert "semantic_duplicate_rejects" not in metrics

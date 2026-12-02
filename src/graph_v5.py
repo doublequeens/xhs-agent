@@ -49,6 +49,14 @@ def _gateway_node(node_fn, *, gateway: Any | None = None):
             from src.graph_v4 import _get_v4_gateway
 
             effective = _get_v4_gateway()
+        from src.visual_ai.protocols import InvocationPolicy
+
+        v5_policy = InvocationPolicy(
+            deadline_seconds=300.0,
+            candidate_attempt_ceiling=100,
+        )
+        if hasattr(node_fn, '__code__') and 'policy' in node_fn.__code__.co_varnames:
+            return node_fn(state, gateway=effective, policy=v5_policy)
         return node_fn(state, gateway=effective)
 
     wrapped.__name__ = getattr(node_fn, "__name__", "v5_gateway_node")
@@ -107,10 +115,10 @@ class _GatewayRelevanceGate(v5assets.RelevanceGate):
         from src.visual_ai.protocols import InvocationRequest
 
         request = InvocationRequest(
-            run_id="relevance-gate",
+            run_id=f"relevance-{query.need_id}",
             run_mode="shadow",
-            candidate_id="relevance-gate",
-            revision_id="relevance-gate",
+            candidate_id="relevance",
+            revision_id="relevance",
             node="asset_layer",
             page_ids=("carousel",),
             operation_kind="v5_relevance_gate",
@@ -175,7 +183,11 @@ def create_graph_v5(
         """Adapter: the post_qa repainter seam backed by Gemini text editing."""
 
         def repaint(self, png_bytes, regions, texts):
-            page_id = regions[0].fragment_ref.rsplit("-", 1)[0] if regions else "unknown"
+            from src.graph_v4 import _get_v4_gateway
+
+            effective = gateway or _post_qa_state.get("visual_llm_gateway")
+            if effective is None:
+                effective = _get_v4_gateway()
             identity = {
                 "run_id": _post_qa_state.get("run_id", "run"),
                 "run_mode": _post_qa_state.get("run_mode", "shadow"),
@@ -183,7 +195,7 @@ def create_graph_v5(
                 "revision_id": _post_qa_state.get("revision_id", "r"),
             }
             return correct_page_text(
-                gateway=gateway or _post_qa_state.get("visual_llm_gateway"),
+                gateway=effective,
                 request_identity=identity,
                 page_id=_post_qa_state.get("_current_page_id", "page"),
                 png_bytes=png_bytes,
@@ -198,6 +210,17 @@ def create_graph_v5(
         _post_qa_state.update(state)
         readback = readback_fn or _gateway_readback(gateway)
         corrector = repainter if repainter is not None else _GeminiCorrector()
+
+        # v5 needs more attempts: 5-18 pages × (1 generate + 1 readback +
+        # 1 correction) + planning retries. The default 14 is too tight.
+        from src.visual_ai.protocols import InvocationPolicy
+
+        v5_policy = InvocationPolicy(
+            deadline_seconds=300.0,
+            max_attempts=3,
+            max_schema_repairs=2,
+            candidate_attempt_ceiling=100,
+        )
         return v5postqa.post_qa_node(state, readback_fn=readback, repainter=corrector)
 
     _post_qa_action.__name__ = "v5_post_qa"
@@ -259,10 +282,10 @@ def _gateway_readback(gateway: Any | None):
         from src.visual_ai.protocols import InvocationRequest
 
         request = InvocationRequest(
-            run_id="post-qa-readback",
+            run_id=f"readback-{page.page_id}",
             run_mode="shadow",
-            candidate_id="post-qa-readback",
-            revision_id="post-qa-readback",
+            candidate_id="readback",
+            revision_id="readback",
             node="post_qa",
             page_ids=(page.page_id,),
             operation_kind="v5_post_qa_readback",

@@ -29,6 +29,17 @@ def configured_visual_model() -> str:
     return model
 
 
+def configured_authoring_model() -> str:
+    """Model for the v4 structured text path (semantic/authoring/critic).
+
+    Run 2026-09-22T1637: the image model could not produce placement-valid
+    pagination even with two repair rounds per fingerprint, so structured
+    text calls split onto GEMINI_AUTHORING_MODEL. Unset falls back to the
+    visual model, preserving the original single-model behavior.
+    """
+    return os.environ.get("GEMINI_AUTHORING_MODEL") or configured_visual_model()
+
+
 def _developer_api_client() -> Any:
     return genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
@@ -37,7 +48,7 @@ def get_structured_visual_model(
     *,
     client: Any | None = None,
 ) -> StructuredVisualModel:
-    model = configured_visual_model()
+    model = configured_authoring_model()
     return GeminiStructuredVisualModel(
         client=client if client is not None else _developer_api_client(),
         model=model,
@@ -71,10 +82,13 @@ def get_v4_visual_llm_gateway(
     # is a supported seam for offline tests and local providers.
     if provider_config is None:
         model = configured_visual_model()
+        text_model = configured_authoring_model()
         api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required for the default v4 Gemini factory")
-        config = ProviderConfig(provider="gemini", model=model, api_key=api_key)
+        config = ProviderConfig(
+            provider="gemini", model=model, api_key=api_key, text_model=text_model
+        )
     else:
         config = provider_config
         if config.provider == "gemini":

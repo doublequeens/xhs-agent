@@ -35,29 +35,35 @@ def next_node(state: AgentState) -> Literal["R1_REFLECTOR", "R2_COMPLIANCE", "HA
     return next_node_value
 
 
-def add_content_chain(builder, *, set_entry_point: bool = True) -> None:
+def add_content_chain(builder, *, set_entry_point: bool = True, input_schema=None) -> None:
     """Add the shared domain/topic/writing chain and its edges to ``builder``."""
 
-    builder.add_node("domain_router", nodes.domain_router_node)
-    builder.add_node("domain_confirmation", nodes.domain_confirmation_node)
-    builder.add_node("memory_retriever", nodes.retrieve_memory_node)
-    builder.add_node("topic_signal_collector", nodes.topic_signal_collector_node)
-    builder.add_node("creative_brief_builder", nodes.creative_brief_builder_node)
-    builder.add_node("topic_ideator", nodes.topic_ideator_node)
-    builder.add_node("topic_diversity_filter", nodes.topic_diversity_filter_node)
-    builder.add_node("angle_strategist", nodes.angle_strategist_node)
-    builder.add_node("novelty_guard", nodes.novelty_guard_node)
-    builder.add_node("virality_score", nodes.virality_scorer_node)
-    builder.add_node("evidence_brief", nodes.evidence_brief_node)
-    builder.add_node("outline_architect", nodes.outline_architect_node)
-    builder.add_node("draft_writer", nodes.draft_writer_node)
-    builder.add_node("title_lab", nodes.title_lab_node)
-    builder.add_node("title_ranker", nodes.title_ranker_node)
-    builder.add_node("decision_engine", nodes.decision_engine_node)
-    builder.add_node("r1_reflector", nodes.r1_reflector_node)
-    builder.add_node("r2_compliance", nodes.r2_compliance_node)
-    builder.add_node("hashtag", nodes.hashtag_node)
-    builder.add_node("assembler", nodes.assembler_node)
+    def add_node(name, node):
+        if input_schema is None:
+            builder.add_node(name, node)
+        else:
+            builder.add_node(name, node, input_schema=input_schema)
+
+    add_node("domain_router", nodes.domain_router_node)
+    add_node("domain_confirmation", nodes.domain_confirmation_node)
+    add_node("memory_retriever", nodes.retrieve_memory_node)
+    add_node("topic_signal_collector", nodes.topic_signal_collector_node)
+    add_node("creative_brief_builder", nodes.creative_brief_builder_node)
+    add_node("topic_ideator", nodes.topic_ideator_node)
+    add_node("topic_diversity_filter", nodes.topic_diversity_filter_node)
+    add_node("angle_strategist", nodes.angle_strategist_node)
+    add_node("novelty_guard", nodes.novelty_guard_node)
+    add_node("virality_score", nodes.virality_scorer_node)
+    add_node("evidence_brief", nodes.evidence_brief_node)
+    add_node("outline_architect", nodes.outline_architect_node)
+    add_node("draft_writer", nodes.draft_writer_node)
+    add_node("title_lab", nodes.title_lab_node)
+    add_node("title_ranker", nodes.title_ranker_node)
+    add_node("decision_engine", nodes.decision_engine_node)
+    add_node("r1_reflector", nodes.r1_reflector_node)
+    add_node("r2_compliance", nodes.r2_compliance_node)
+    add_node("hashtag", nodes.hashtag_node)
+    add_node("assembler", nodes.assembler_node)
 
     builder.add_edge("domain_router", "domain_confirmation")
     builder.add_edge("domain_confirmation", "memory_retriever")

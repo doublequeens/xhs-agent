@@ -355,6 +355,7 @@ def _wrap_graphemes(
     *,
     font: ImageFont.FreeTypeFont,
     max_width_px: float,
+    font_size_px: float | None = None,
 ) -> tuple[tuple[str, ...], tuple[float, ...]]:
     clusters = tuple(regex.findall(r"\X", text))
     if not clusters:
@@ -367,13 +368,25 @@ def _wrap_graphemes(
                 "a single grapheme cluster is wider than the available width"
             )
 
+    # Run 2026-09-21T1328 (page_8): Q2's line-length metric bounds a line at
+    # graphemes x font_size <= lane, but ink-width wrapping packs pure-CJK
+    # lines denser than that (ink runs ~0.86em per grapheme), so the bound
+    # was unsatisfiable at every font size. Cap graphemes per line at
+    # floor(lane / font_size) so every line satisfies both the ink lane and
+    # the source-derived policy bound by construction.
+    max_graphemes: int | None = None
+    if font_size_px is not None and font_size_px > 0:
+        max_graphemes = max(1, int(max_width_px // font_size_px))
+
     lines: list[str] = []
     widths: list[float] = []
     current = ""
     for cluster in clusters:
         candidate = current + cluster
         candidate_width = _text_extent(font, candidate)
-        if current and candidate_width > max_width_px:
+        over_ink = candidate_width > max_width_px
+        over_bound = max_graphemes is not None and len(candidate) > max_graphemes
+        if current and (over_ink or over_bound):
             lines.append(current)
             widths.append(_text_extent(font, current))
             current = cluster
@@ -413,6 +426,7 @@ def measure_text_v4(
             explicit_line,
             font=font,
             max_width_px=max_width,
+            font_size_px=font_size,
         )
         lines.extend(wrapped)
         widths.extend(wrapped_widths)

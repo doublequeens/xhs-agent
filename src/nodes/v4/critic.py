@@ -153,7 +153,8 @@ def _model_identity(gateway: Any, state: Mapping[str, Any]) -> tuple[str | None,
     # No current v4 durable authoring attestation carries a model identity.
     # State is untrusted workflow input, so it cannot promote independence.
     authoring = None
-    configured = getattr(getattr(gateway, "provider_config", None), "model", None)
+    config = getattr(gateway, "provider_config", None)
+    configured = getattr(config, "text_model", None) or getattr(config, "model", None)
     evaluator = configured if type(configured) is str else None
     return authoring, evaluator
 

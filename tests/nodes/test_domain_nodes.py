@@ -216,7 +216,7 @@ def test_outline_rejects_model_rewritten_narrative_plan(monkeypatch):
 def test_draft_rejects_model_rewritten_narrative_plan(monkeypatch):
     outline = invoke_outline_node(monkeypatch, narrative=narrative_plan())
 
-    with pytest.raises(ValueError, match="must preserve the selected narrative_plan"):
+    with pytest.raises(RuntimeError, match="draft writer error after 3 attempts"):
         invoke_draft_node(
             monkeypatch,
             outline=outline,
@@ -854,3 +854,121 @@ def test_novelty_guard_node_requires_domain_context_before_vector_query(monkeypa
         novelty_guard_node({"angles": []})
 
     assert called["query"] is False
+
+
+def test_title_ranker_repairs_rewritten_narrative_plan(monkeypatch):
+    """Run 2026-09-20T17xx: title_ranker checked the narrative_plan guard
+    OUTSIDE its self-repair loop, so a model-rewritten plan killed the run on
+    the first attempt. The plan check must live inside the retry loop like
+    draft_writer's, so the repair loop can heal it."""
+    from src.nodes import node_g_title_ranker as module
+
+    authoritative = narrative_plan()
+    rewritten = narrative_plan("cognitive_correction")
+
+    def _draft_entry():
+        return {
+            "draft_id": "draft_001",
+            "draft_md": "正文",
+            "topic_id": "tp_001",
+            "angle_id": "ag_001",
+            "narrative_plan": authoritative.model_dump(mode="json"),
+        }
+
+    def _winner_json(plan):
+        payload = {
+            "draft_id": "draft_001",
+            "draft_md": "正文",
+            "best_title": "最佳标题",
+            "best_title_id": "t1",
+            "safer_title": "稳妥标题",
+            "safer_title_id": "t2",
+            "best_cover_copy": "封面文案",
+            "why_win": ["兑现承诺"],
+            "must_fix_if_selected": [],
+            "optional_improvements": [],
+            "topic_id": "tp_001",
+            "topic": "下班直接赴约",
+            "angle_id": "ag_001",
+            "angle": "执行教程",
+            "target_group": "通勤上班族",
+            "core_pain": "没时间重画",
+            "narrative_plan": plan.model_dump(mode="json"),
+        }
+        return {
+            "ranking": [
+                {
+                    "draft_id": "draft_001",
+                    "total_score": 9.0,
+                    "best_title_for_this_draft": "最佳标题",
+                    "reason": "兑现承诺",
+                }
+            ],
+            "winner": payload,
+        }
+
+    responses = [_winner_json(rewritten), _winner_json(authoritative)]
+
+    class FakeModel:
+        def __init__(self):
+            self.calls = 0
+
+        def execute(self, _messages):
+            self.calls += 1
+            return responses[min(self.calls, len(responses)) - 1]
+
+    fake = FakeModel()
+    monkeypatch.setattr(module, "get_model", lambda: fake)
+
+    result = module.title_ranker_node(
+        {
+            "drafts": [_draft_entry()],
+            "titles_options": [{"title_id": "t1", "title": "最佳标题"}],
+            "domain_context": {
+                "domain": "beauty",
+                "subdomain": "makeup_basics",
+                "profile_version": "beauty-v1",
+            },
+            "content_policy": {},
+        }
+    )
+
+    assert fake.calls == 2
+    assert result["selected_narrative_plan"] == authoritative
+
+
+def test_blocked_r2_after_exhausted_r1_interrupts_instead_of_looping():
+    """Run 2026-09-21T1207: R2(block) -> R1 -> [round ceiling forces R2] ->
+    R2(block) -> R1 ... oscillated for 75+ minutes with no total ceiling.
+    When a blocked R2's own input carries revision_meta.round >= 3 (the R1
+    budget was already exhausted on this cycle), routing back to R1 can
+    never terminate: the hard compliance gate must fail the run loudly
+    instead of looping or force-passing."""
+    from src.nodes.node_j_decision_engine import _enforce_blocked_r2_decision
+
+    decision_input = {
+        "compliance_audit": {"block_publish": True, "matched_policy_rules": ["guaranteed_outcome"]},
+        "content_snapshot": {"draft_id": "draft_001"},
+        "revision_meta": {"revision_id": "rev-9", "round": 3, "diff_summary": [], "next_actions": []},
+    }
+    decision_output = {"next_node": "HASHTAG_SEO", "normalized_input": {}}
+
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="compliance"):
+        _enforce_blocked_r2_decision(decision_output, decision_input)
+
+
+def test_blocked_r2_with_fresh_r1_budget_still_routes_back():
+    from src.nodes.node_j_decision_engine import _enforce_blocked_r2_decision
+
+    decision_input = {
+        "compliance_audit": {"block_publish": True, "matched_policy_rules": []},
+        "content_snapshot": {"draft_id": "draft_001"},
+        "revision_meta": {"revision_id": "rev-1", "round": 1, "diff_summary": [], "next_actions": []},
+    }
+    decision_output = {"next_node": "HASHTAG_SEO", "normalized_input": {}}
+
+    result = _enforce_blocked_r2_decision(decision_output, decision_input)
+
+    assert result["next_node"] == "R1_REFLECTOR"

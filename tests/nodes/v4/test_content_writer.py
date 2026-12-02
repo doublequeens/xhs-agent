@@ -13,123 +13,45 @@ def v4_terminal_state(tmp_path: Path):
     return approved_terminal_state(tmp_path)
 
 
-class RecordingManager:
-    def __init__(
-        self,
-        *,
-        structured_error: Exception | None = None,
-        vector_error: Exception | None = None,
-        cleanup_error: Exception | None = None,
-        structured_present: bool = True,
-        vector_present: bool = True,
-    ):
-        self.structured_error = structured_error
-        self.vector_error = vector_error
-        self.cleanup_error = cleanup_error
-        self.structured_present = structured_present
-        self.vector_present = vector_present
-        self.structured = []
-        self.vector = []
-        self.deleted = []
-        self.initialized_with = None
-
-    def init_db(self, schema_path):
-        self.initialized_with = schema_path
-
-    def save_generated_content(self, record):
-        if self.structured_error is not None:
-            raise self.structured_error
-        self.structured.append(record)
-
-    def save_embedding_content(self, record):
-        if self.vector_error is not None:
-            raise self.vector_error
-        self.vector.append(record)
-
-    def delete_content_by_id(self, content_id):
-        self.deleted.append(content_id)
-        if self.cleanup_error is not None:
-            raise self.cleanup_error
-
-    def get_content_by_id(self, content_id):
-        if self.structured_present and any(
-            record.content_id == content_id for record in self.structured
-        ):
-            return {"content_id": content_id}
-        return None
-
-    def get_embedding_content_by_id(self, content_id):
-        return self.vector_present and any(
-            record.content_id == content_id for record in self.vector
-        )
+@pytest.fixture
+def persistence(tmp_path, monkeypatch):
+    from memory.memory_manager import XHSMemoryManager
+    from memory.vector_memory import XHSVectorMemory
+    monkeypatch.setattr("memory.vector_memory.embed_texts", lambda texts: [[0.1, 0.2, 0.3] for _ in texts])
+    vector = XHSVectorMemory(tmp_path / "chroma")
+    manager = XHSMemoryManager(tmp_path / "memory.db")
+    manager._create_vector_memory = lambda: vector
+    return manager, vector
 
 
-def test_v4_writer_saves_same_record_to_structured_and_vector_memory(v4_terminal_state):
+def test_vector_failure_keeps_sql_and_recovery_evidence_then_reconciles(v4_terminal_state, persistence, monkeypatch):
+    import sqlite3
     from src.nodes.v4.content_writer import content_writer_v4_node
-
-    manager = RecordingManager()
-    result = content_writer_v4_node(
-        v4_terminal_state,
-        database_factory=lambda: manager,
-    )
-
-    assert result == {"data_writed": True, "current_node": "CONTENT_WRITER"}
-    assert manager.initialized_with == "memory/schema.sql"
-    assert manager.structured[0] is manager.vector[0]
-
-
-def test_v4_writer_contextualizes_structured_write_failure(v4_terminal_state):
-    from src.nodes.v4.content_writer import content_writer_v4_node
-
-    manager = RecordingManager(structured_error=RuntimeError("sqlite boom"))
-    with pytest.raises(RuntimeError, match="structured database sqlite") as error:
+    manager, vector = persistence
+    add = vector.add_content_if_absent
+    def committed_then_failed(**kwargs):
+        add(**kwargs)
+        raise OSError("vector boom")
+    monkeypatch.setattr(vector, "add_content_if_absent", committed_then_failed)
+    with pytest.raises(RuntimeError) as error:
         content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)
-
-    assert isinstance(error.value.__cause__, RuntimeError)
-    assert str(error.value.__cause__) == "sqlite boom"
-
-
-def test_v4_writer_compensates_structured_row_when_vector_write_fails(
-    v4_terminal_state,
-):
-    from src.nodes.v4.content_writer import content_writer_v4_node
-
-    manager = RecordingManager(vector_error=RuntimeError("vector boom"))
-    with pytest.raises(RuntimeError, match="vector database chromadb") as error:
-        content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)
-
-    assert manager.deleted == [manager.structured[0].content_id]
-    assert isinstance(error.value.__cause__, RuntimeError)
     assert str(error.value.__cause__) == "vector boom"
+    with sqlite3.connect(manager.db_path) as connection:
+        assert connection.execute("select count(*) from contents").fetchone()[0] == 1
+        assert connection.execute("select count(*) from memory_events where event_type='v4_vector_recovery_pending'").fetchone()[0] == 1
+    assert content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)["data_writed"]
+    assert vector.collection.count() == 1
 
 
-def test_v4_writer_preserves_vector_cause_when_compensation_fails(v4_terminal_state):
+def test_conflicting_vector_document_fails_without_mutation(v4_terminal_state, persistence):
     from src.nodes.v4.content_writer import content_writer_v4_node
-
-    manager = RecordingManager(
-        vector_error=RuntimeError("vector boom"),
-        cleanup_error=OSError("cleanup boom"),
-    )
-    with pytest.raises(RuntimeError, match="compensation delete failed: cleanup boom") as error:
+    manager, vector = persistence
+    content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)
+    item = vector.collection.get(include=["documents", "metadatas"])
+    vector.collection.update(ids=item["ids"], documents=["conflict"], embeddings=[[0.1, 0.2, 0.3]])
+    with pytest.raises(RuntimeError, match="vector persistence"):
         content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)
-
-    assert manager.deleted == [manager.structured[0].content_id]
-    assert isinstance(error.value.__cause__, RuntimeError)
-    assert str(error.value.__cause__) == "vector boom"
-
-
-def test_v4_writer_does_not_report_success_when_a_store_cannot_confirm_record(
-    v4_terminal_state,
-):
-    from src.nodes.v4.content_writer import content_writer_v4_node
-
-    manager = RecordingManager(vector_present=False)
-    result = content_writer_v4_node(
-        v4_terminal_state,
-        database_factory=lambda: manager,
-    )
-
-    assert result == {"data_writed": False, "current_node": "CONTENT_WRITER"}
+    assert vector.collection.get(include=["documents"])["documents"] == ["conflict"]
 
 
 def test_build_content_record_v4_maps_existing_schema_fields(v4_terminal_state):
@@ -235,3 +157,47 @@ def test_verified_rendered_paths_v4_rejects_page_symlink(v4_terminal_state):
     page_path.symlink_to(target.name)
     with pytest.raises(Exception):
         verified_rendered_paths_v4(v4_terminal_state)
+
+
+def test_conflicting_sql_content_fails_without_mutation(v4_terminal_state, persistence):
+    import sqlite3
+    from src.nodes.v4.content_writer import content_writer_v4_node
+    manager, vector = persistence
+    content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)
+    with sqlite3.connect(manager.db_path) as connection:
+        connection.execute("update contents set title = 'conflict'")
+    with pytest.raises(RuntimeError, match="conflicting or unverifiable structured"):
+        content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)
+    with sqlite3.connect(manager.db_path) as connection:
+        assert connection.execute("select title from contents").fetchone()[0] == "conflict"
+    assert vector.collection.count() == 1
+
+
+def test_vector_confirmation_failure_raises_and_records_recovery(v4_terminal_state, persistence, monkeypatch):
+    import sqlite3
+    from src.nodes.v4.content_writer import content_writer_v4_node
+    manager, vector = persistence
+    monkeypatch.setattr(vector.collection, "get", lambda **kwargs: {"ids": [], "documents": [], "metadatas": []})
+    with pytest.raises(RuntimeError) as error:
+        content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)
+    assert "could not be confirmed" in str(error.value.__cause__)
+    with sqlite3.connect(manager.db_path) as connection:
+        assert connection.execute("select count(*) from memory_events where event_type='v4_vector_recovery_pending'").fetchone()[0] == 1
+
+
+def test_vector_creation_failure_records_recovery(v4_terminal_state, persistence, monkeypatch):
+    import sqlite3
+    from src.nodes.v4.content_writer import content_writer_v4_node
+    manager, vector = persistence
+    def fail():
+        raise OSError("vector init boom")
+    monkeypatch.setattr(manager, "_create_vector_memory", fail)
+    with pytest.raises(RuntimeError) as error:
+        content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)
+    assert str(error.value.__cause__) == "vector init boom"
+    with sqlite3.connect(manager.db_path) as connection:
+        assert connection.execute("select count(*) from contents").fetchone()[0] == 1
+        assert connection.execute("select count(*) from memory_events where event_type='v4_vector_recovery_pending'").fetchone()[0] == 1
+    monkeypatch.setattr(manager, "_create_vector_memory", lambda: vector)
+    assert content_writer_v4_node(v4_terminal_state, database_factory=lambda: manager)["data_writed"]
+    assert vector.collection.count() == 1

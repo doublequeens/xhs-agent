@@ -104,6 +104,7 @@ class V4Harness:
         self.shadow_root = tmp_path / "outputs" / "shadow"
         self.publish_root_sentinel = tmp_path / "outputs" / "publish"
         self.critic_calls = 0
+        self.authoring_reentries = []
         self._stop_after_failures: int | None = None
         self.gateway = _HarnessGateway()
 
@@ -183,6 +184,17 @@ class V4Harness:
         from src.visual_design.v4.authoring_qa import evaluate_authoring
 
         def authoring(_state, **_kwargs):
+            nonlocal inputs
+            revision = _state.get("revision", 1)
+            if revision > 1:
+                self.authoring_reentries.append((revision, _state.get("revision_request_v4")))
+            candidate = _state.get("candidate_id", self.candidate_id)
+            if (inputs.artifact_paths.identity.revision_id != f"revision-{revision}"
+                    or inputs.artifact_paths.identity.candidate_id != candidate):
+                from tests.review.test_v4_workspace import _inputs
+                inputs = _inputs(self.tmp_path / "world", revision=revision,
+                                 run_id=self.thread_id, candidate_id=candidate)
+                self.inputs = inputs
             q1 = evaluate_authoring(
                 inputs.page_brief_set,
                 inputs.semantic_content_model,
@@ -192,6 +204,8 @@ class V4Harness:
                 content_atom_set=inputs.content_atom_set,
             )
             return {
+                "semantic_content_model": inputs.semantic_content_model,
+                "semantic_model": inputs.semantic_content_model,
                 "narrative": inputs.carousel_narrative,
                 "carousel_narrative": inputs.carousel_narrative,
                 "page_brief_set": inputs.page_brief_set,
@@ -233,7 +247,7 @@ class V4Harness:
 
         monkeypatch.setattr(v4composition, "composition_planning_node", composition)
 
-        def asset_resolver(_state):
+        def asset_resolver(_state, **_providers):
             return {
                 "asset_manifest": inputs.asset_manifest,
                 "asset_resolution_result": inputs.asset_resolution_result,
@@ -386,7 +400,7 @@ class V4Harness:
 
     def build(self) -> Any:
         return graph_v4_module.create_graph_v4(
-            checkpointer=InMemorySaver(),
+            checkpointer=InMemorySaver(serde=_ObjectCheckpointSerializer()),
             gateway=self.gateway,
         )
 

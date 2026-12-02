@@ -49,6 +49,14 @@ def verify_v4_final_policy(state: Mapping[str, Any]) -> V4FinalGuardResult:
 
     if not isinstance(state, Mapping):
         raise V4FinalGuardError("v4 Final Guard requires a state mapping")
+    copy_binding = {}
+    if state.get("copy_review_required_v4"):
+        from src.nodes.v4.copy_review import verify_copy_approval
+
+        try:
+            copy_binding["copy_review_decision_sha256"] = verify_copy_approval(state)
+        except Exception as error:
+            raise V4FinalGuardError("v4 Final Guard requires verified copy approval") from error
     inputs = _coerce_inputs(state)
     workspace = _coerce_workspace(state, inputs)
     try:
@@ -100,6 +108,7 @@ def verify_v4_final_policy(state: Mapping[str, Any]) -> V4FinalGuardResult:
         decision_reference_canonical_sha256=reference.canonical_sha256,
         workspace_reference_canonical_sha256=workspace.reference.canonical_sha256,
         human_review_decision=checked.model_dump(mode="json"),
+        **copy_binding,
     )
     return V4FinalGuardResult(
         attestation=attestation,

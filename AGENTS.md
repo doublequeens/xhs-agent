@@ -18,9 +18,9 @@
 
 ## Current architecture
 
-生产图由 `src/graph_v4.py` 构建，采用 `llm_scene_v4` 动态视觉生产路径。内容主链从 domain routing、选题、写作经过 R1/R2、标题、hashtag 到 assembler；assembler 之后进入 v4 链：`content_atomizer → content_lock_builder → semantic_modeling → visual_authoring → asset_resolver → composition_planning → layout_compiler → design_plan_qa → generic_scene_renderer → render_qa → visual_critic → review_workspace_builder → human_review → final_policy_guard → content_writer`。Human Review 通过本地 graph-free review CLI 完成，所有新 production run 的 registry 身份在 checkpoint 之前固定为 v4。修订回路由 typed revision state machine 驱动，Q0–Q3 硬门失败不得强制放行；Q4 失败可在预算内回到对应 producing node，耗尽后带 `visual_needs_attention` 进入人工审核。旧 checkpoint 不属于当前恢复面，物理删除 v3 代码是单独的后续退休计划。
+生产图由 `src/graph_v4.py` 构建，采用 `llm_scene_v4` 动态视觉生产路径。内容主链从 domain routing、选题、写作经过 R1/R2、标题、hashtag 到 assembler；assembler 之后先进入文案审核，再进入 v4 链：`content_atomizer → content_lock_builder → semantic_modeling → visual_authoring → asset_resolver → composition_planning → layout_compiler → design_plan_qa → generic_scene_renderer → render_qa → visual_critic → review_workspace_builder → human_review → final_policy_guard → content_writer`。终端完成文案与视觉两个审核门；视觉审核也支持可选的本地 graph-free review CLI，所有新 production run 的 registry 身份在 checkpoint 之前固定为 v4。修订回路由 typed revision state machine 驱动，Q0–Q3 硬门失败不得强制放行；Q4 失败可在预算内回到对应 producing node，耗尽后带 `visual_needs_attention` 进入人工审核。旧 checkpoint 不属于当前恢复面，物理删除 v3 代码是单独的后续退休计划。
 
-视觉阶段的关键约束（v5 设计已批准，实施期间 v4 约束继续适用于 v4 链）：一套 carousel 只用一个 `template_family`（六个 family 是参考视觉 DNA，不是固定页面模板）；页数 5–18 由结构层 `visual_authoring` 根据内容决定；页内文字必须通过生成后多模态 QA 的逐字校验（或经本地重绘修复后校验）后才能进入发布包；图片不得自动加入 AI 标识、示意图标签或免责声明；AI 来源仅写入内部 manifest。Human Review 统一在所有硬 QA 之后进行一次；Final Guard 在其后执行，硬 QA 永远不允许强制放行，审美覆盖可由人工显式记录。
+视觉阶段的关键约束（v5 设计已批准，实施期间 v4 约束继续适用于 v4 链）：一套 carousel 只用一个 `template_family`（六个 family 是参考视觉 DNA，不是固定页面模板）；页数 5–18 由结构层 `visual_authoring` 根据内容决定；页内文字必须通过生成后多模态 QA 的逐字校验（或经本地重绘修复后校验）后才能进入发布包；图片不得自动加入 AI 标识、示意图标签或免责声明；AI 来源仅写入内部 manifest。视觉 Human Review 在所有硬 QA 之后进行，文案审核位于视觉生产之前；Final Guard 在其后执行，硬 QA 永远不允许强制放行，审美覆盖可由人工显式记录。
 
 ## Non-negotiable contracts
 

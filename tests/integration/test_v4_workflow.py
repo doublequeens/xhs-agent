@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 from langgraph.types import Command
 
-from src.schemas.v4.revision import VisualExecutionInterrupted
 from src.nodes.v4 import content_writer as v4content_writer
 
 from tests.integration.v4_harness import (
@@ -86,8 +85,7 @@ def test_failed_q4_routes_to_revision_and_exhausts_budget_durable_across_resume(
 ):
     harness = V4Harness(monkeypatch, tmp_path)
 
-    # Phase 1: one aesthetic failure consumes the single non-LAYOUT repair;
-    # halt before the critic re-evaluates.
+    # Stop after the first repair before the critic re-evaluates.
     harness._stop_after_failures = 1
     harness._install_stubs(critic_passes=False)
     graph = harness.build()
@@ -99,15 +97,15 @@ def test_failed_q4_routes_to_revision_and_exhausts_budget_durable_across_resume(
     # The budget lives in checkpointed state: resuming must NOT reset it.
     assert state.next == ("visual_critic",)
 
-    # Phase 2: resume on the same thread; the second identical fingerprint
-    # exhausts the candidate through the REAL revision node (Task 14
-    # semantics: non-LAYOUT layers get exactly one repair).
+    # Two effective repairs are permitted; the third failure enters review
+    # with visual attention rather than resetting the checkpointed budget.
     harness._stop_after_failures = None
-    with pytest.raises(VisualExecutionInterrupted) as exhausted:
-        graph.invoke(None, config)
-    assert exhausted.value.consumed_budget == 2
+    graph.invoke(None, config)
     final = graph.get_state(config)
-    assert final.values["revision_history_v4"] is not None
+    assert harness.critic_calls == 4  # includes the interrupted second call
+    assert len(final.values["revision_history_v4"]) == 2
+    assert final.values["review_status"] == "visual_needs_attention"
+    assert final.next == ("human_review",)
 
 
 def test_request_revision_action_loops_through_typed_revision(monkeypatch, tmp_path):
@@ -133,8 +131,8 @@ def test_request_revision_action_loops_through_typed_revision(monkeypatch, tmp_p
     history = values["revision_history_v4"]
     assert len(history) == 1
     assert history[0].target_layer == "AESTHETIC"
-    assert values["review_status"] == "revision_requested"
-    assert values["route"] == "visual_critic"
+    assert values["review_status"] is None
+    assert values["revision_id"] == "revision-2"
 
 
 def test_visible_copy_edit_routes_to_r2_compliance(monkeypatch, tmp_path):

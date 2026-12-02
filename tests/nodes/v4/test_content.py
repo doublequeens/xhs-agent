@@ -253,3 +253,46 @@ def test_invalidation_clears_lock_atoms_and_all_downstream_v4_slots_but_not_copy
     assert required <= patch.keys()
     assert all(patch[key] is None for key in required)
     assert "publish_package" not in patch
+
+
+def test_long_plain_paragraph_splits_into_sentence_units():
+    """Run 2026-09-23T0454 (page-13 volume whack-a-mole): whole-paragraph
+    atoms force the pagination to place huge monoliths; splitting PLAIN
+    paragraphs (no inline markdown, so every sub-slice is verbatim) at
+    sentence boundaries before the ContentLock gives the visual chain
+    finer, safer atoms. Locked text is untouched — splits are source-slice
+    exact."""
+    from src.nodes.v4.content import project_visible_copy
+
+    long_paragraph = (
+        "通勤早晨最怕的就是脸颊上一道明显的枕头压痕，直接上妆会让粉底填进凹陷里越来越明显。"
+        "正确顺序是先花五分钟把压痕平复回去再上底妆，整体妆面会服帖很多。"
+        "第一步用温水洁面后指腹轻拍压痕处，帮助局部循环。"
+        "第二步用保湿品按压上脸并等待吸收，让皮肤先回到较平整的状态。"
+        "第三步再用少量底妆分区上脸，按压代替拉扯。"
+        "午间如果需要补防晒，先用吸油纸轻按出油处再按压补涂，妆面能保持统一。"
+        "全程只需要手边的常规护肤品，不需要额外购买新的产品。"
+    )
+    projection = project_visible_copy(content=long_paragraph)
+
+    paragraphs = [unit for unit in projection.units if unit.structural_role == "paragraph"]
+    assert len(paragraphs) >= 4, [unit.text[:12] for unit in paragraphs]
+    for unit in paragraphs:
+        assert len(unit.text) <= 200, (unit.unit_id, len(unit.text))
+        # Every split unit is a verbatim source slice (hash binds it).
+        source = long_paragraph
+        assert unit.text == source[unit.raw_start:unit.raw_end]
+
+    # Round-trip: units in order reconstruct the paragraph exactly.
+    joined = "".join(unit.text for unit in paragraphs)
+    assert joined == long_paragraph
+
+
+def test_markdown_laden_paragraph_stays_whole():
+    from src.nodes.v4.content import project_visible_copy
+
+    paragraph = "带**加粗**的长段落" + "，句一。" * 40
+    projection = project_visible_copy(content=paragraph)
+    paragraphs = [unit for unit in projection.units if unit.structural_role == "paragraph"]
+    # Inline-markdown lines cannot be verbatim-sliced; they stay whole.
+    assert len(paragraphs) == 1

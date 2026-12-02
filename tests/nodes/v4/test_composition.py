@@ -7,6 +7,7 @@ import pytest
 
 from src.nodes.v4.composition import build_layout_program
 from src.schemas.v4.content import canonical_sha256_v4
+from src.schemas.assets import AssetManifest
 from src.schemas.v4.direction import (
     AssetDirectiveV4,
     CarouselNarrativeV4,
@@ -468,3 +469,449 @@ def test_primary_focus_lands_in_first_region_regardless_of_order() -> None:
     placement_by_ref = {p.fragment_ref: p for p in program.fragment_placements}
     first_region = program.regions[0].region_id
     assert placement_by_ref["fragment-2"].region_id == first_region
+
+
+def test_composition_fallback_places_pages_beyond_model_preferences():
+    """Run 2026-09-21T1328: the deterministic fallback was dead code — every
+    registry grammar it tried was rejected by the preferred-compositions
+    membership check inside build_layout_program, so pages whose model
+    preferences were all task-kind-incompatible (page_3/page_8) could never
+    place and exhausted the revision budget. The fallback must be able to
+    place a compatible grammar outside the model's preference list."""
+    from src.nodes.v4.composition import build_layout_program, composition_planning_node
+    from src.schemas.v4.direction import PageBriefSetV4
+
+    # Reuse an existing fixture world, then break one page's preferences so
+    # only the fallback can save it.
+    from tests.review.test_v4_workspace import _inputs
+
+    import tempfile, pathlib
+    tmp = tempfile.mkdtemp()
+    inputs = _inputs(pathlib.Path(tmp), run_id="thread-fb")
+    page_set = inputs.page_brief_set
+    first = page_set.pages[0]
+    beat = next(b for b in inputs.visual_direction_plan.narrative.beats if b.beat_id == first.beat_ref)
+
+    # Find a grammar compatible with the beat but absent from preferences.
+    from src.visual_design.v4.grammars import GRAMMARS
+    from src.schemas.v4.direction import ALLOWED_COMPOSITIONS_V4
+    incompatible_only = [
+        g for g in ALLOWED_COMPOSITIONS_V4
+        if beat.task_kind not in GRAMMARS[g].allowed_narrative_roles
+    ]
+    assert incompatible_only, "fixture needs an incompatible preference to force fallback"
+    broken_preferences = tuple(incompatible_only[:1])
+    compatible = [
+        g for g in ALLOWED_COMPOSITIONS_V4
+        if g not in broken_preferences
+        and beat.task_kind in GRAMMARS[g].allowed_narrative_roles
+    ]
+    assert compatible, "fixture has no fallback candidate"
+
+    import pytest as _pytest
+    from src.schemas.v4.content import canonical_sha256_v4
+
+    raw = first.model_dump(mode="python")
+    raw["preferred_compositions"] = broken_preferences
+    raw.pop("canonical_sha256", None)
+    broken = type(first)(**raw, canonical_sha256=canonical_sha256_v4(raw))
+    pages = (broken, *page_set.pages[1:])
+    set_payload = page_set.model_dump(mode="python")
+    set_payload["pages"] = pages
+    set_payload.pop("canonical_sha256", None)
+    broken_set = PageBriefSetV4(**set_payload, canonical_sha256=canonical_sha256_v4(set_payload))
+
+    state = {
+        "visual_direction_plan": inputs.visual_direction_plan,
+        "page_brief_set": broken_set,
+    }
+    patch = composition_planning_node(state)
+
+    assert patch.get("route") == "layout_compiler", (
+        f"fallback failed to place beyond preferences: {patch.get('normalized_failures_v4')}"
+    )
+    placed = {p.page_id: p for p in patch["layout_programs"]}
+    assert broken.page_id in placed
+    assert placed[broken.page_id].grammar_id in compatible
+
+    # And the membership contract still holds for non-fallback callers.
+    with _pytest.raises(ValueError, match="not present in page brief preferred"):
+        build_layout_program(
+            broken,
+            compatible[0],
+            family=broken_set.template_family,
+            narrative=inputs.visual_direction_plan.narrative,
+        )
+
+
+def test_priority_fragment_placement_is_role_aware():
+    """Run 2026-09-22T0226 (page_5): the model set a table CELL as the page's
+    visual priority, and the unconditional priority->primary-region rule
+    pushed it into the heading display slot, where no font size could fit
+    the whole table. jev judged the whole-table-in-body layout acceptable
+    (option B, p=0.86): only display-class roles (title/cover/heading) may
+    take the primary slot; table-class priorities round-robin into the
+    grid."""
+    from src.nodes.v4.composition import build_layout_program
+    from src.schemas.v4.direction import (
+        CarouselNarrativeV4,
+        NarrativeBeatV4,
+        PageBriefV4,
+    )
+    from src.schemas.v4.semantic import SemanticContentModelV4, SemanticFragmentV4
+    from src.schemas.v4.content import ContentAtomSetV4, ContentAtomV4, canonical_sha256_v4
+
+    body = "短文本"
+    atoms = []
+    for index in range(4):
+        atom_payload = {
+            "atom_id": f"atom-{index}",
+            "source_unit_id": f"unit-{index}",
+            "source_projection_sha256": "1" * 64,
+            "source_field": "content",
+            "raw_start": 0,
+            "raw_end": len(body),
+            "raw_slice_sha256": "2" * 64,
+            "text": body,
+            "role": "paragraph",
+        }
+        atoms.append(ContentAtomV4(**atom_payload, sha256=canonical_sha256_v4(atom_payload)))
+    atom_payload = {"projection_sha256": "1" * 64, "atoms": tuple(atoms)}
+    atom_set = ContentAtomSetV4(**atom_payload, canonical_sha256=canonical_sha256_v4(atom_payload))
+
+    roles = ("table_cell", "table_header", "table_cell", "table_cell")
+    fragments = tuple(
+        SemanticFragmentV4(
+            fragment_id=f"fragment-{index}",
+            source_atom_id=f"atom-{index}",
+            start=0,
+            end=len(body),
+            exact_text=body,
+            semantic_role=roles[index],
+            sequence_index=index,
+        )
+        for index in range(4)
+    )
+    semantic_payload = {
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+        "fragments": fragments,
+        "groups": (),
+    }
+    semantic = SemanticContentModelV4(
+        **semantic_payload, canonical_sha256=canonical_sha256_v4(semantic_payload)
+    )
+
+    refs = tuple(f"fragment-{index}" for index in range(4))
+    page_payload = {
+        "page_id": "page-table",
+        "sequence": 1,
+        "narrative_role": "对比",
+        "beat_ref": "beat-table",
+        "fragment_refs": refs,
+        "visual_priority": (refs[0],),  # a table CELL as priority
+        "density_budget": "high",
+        "preferred_compositions": ("comparison_grid",),
+        "forbidden_patterns": (),
+        "asset_directives": (),
+        "continuity_with_previous": "none",
+    }
+    page = PageBriefV4(**page_payload, canonical_sha256=canonical_sha256_v4(page_payload))
+
+    beat = NarrativeBeatV4(
+        beat_id="beat-table", sequence=1, task_kind="comparison",
+        fragment_refs=refs, task="table test",
+    )
+    narrative_payload = {
+        "template_family": "pink_red",
+        "page_count": 5,
+        "beats": (
+            beat.model_dump(mode="python"),
+            *(
+                NarrativeBeatV4(
+                    beat_id=f"beat-f-{index}", sequence=index + 2, task_kind="comparison",
+                    fragment_refs=("fragment-0",), task="f",
+                ).model_dump(mode="python")
+                for index in range(4)
+            ),
+        ),
+        "density_curve": ("high", "medium", "high", "medium", "high"),
+        "variation_strategy": "v",
+        "continuity_strategy": "c",
+        "art_direction": "a",
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+    }
+    narrative_payload.pop("canonical_sha256", None)
+    narrative = CarouselNarrativeV4(
+        **narrative_payload, canonical_sha256=canonical_sha256_v4(narrative_payload)
+    )
+
+    fragment_roles = {f.fragment_id: f.semantic_role for f in semantic.fragments}
+
+    program = build_layout_program(
+        page, "comparison_grid", family="pink_red",
+        narrative=narrative, fragment_roles=fragment_roles,
+    )
+    placements = {p.fragment_ref: p.region_id for p in program.fragment_placements}
+    # The table-cell priority did NOT take the primary slot; a header did
+    # (round-robin index 1... whichever lands, the cell must not be primary).
+    assert placements["fragment-0"] != "heading"
+
+    # A display-class priority still takes the primary slot.
+    title_semantic = semantic.model_copy(
+        update={"fragments": (fragments[0].model_copy(update={"semantic_role": "title"}), *fragments[1:])}
+    )
+    title_roles = {f.fragment_id: f.semantic_role for f in title_semantic.fragments}
+    program_title = build_layout_program(
+        page, "comparison_grid", family="pink_red",
+        narrative=narrative, fragment_roles=title_roles,
+    )
+    placements_title = {p.fragment_ref: p.region_id for p in program_title.fragment_placements}
+    assert placements_title["fragment-0"] == "heading"
+
+
+def test_comparison_grid_support_stack_respects_registered_region():
+    """Run 2026-09-22T0226 (page_5): the no-asset support branch measured
+    its content bottom WITHOUT the 24px lane gap while the region was
+    registered WITH it, so the last stacked support element overshot its
+    bound region by up to 24px and the compiled page failed validation
+    (same class as run 47's editorial-hero lane gap)."""
+    from src.schemas.v4.direction import (
+        CarouselNarrativeV4,
+        NarrativeBeatV4,
+        PageBriefV4,
+    )
+    from src.schemas.v4.semantic import SemanticContentModelV4, SemanticFragmentV4
+    from src.schemas.v4.content import ContentAtomSetV4, ContentAtomV4, canonical_sha256_v4
+    from src.nodes.v4.composition import build_layout_program
+    from src.visual_design.v4.compiler import LayoutCompilerInputsV4, compile_layout
+    from tests.visual_design.v4.test_compiler import _direction_plan_for as import_direction_plan_for
+
+    body = "纸巾轻按出油处只按不擦即可完成"
+    atoms = []
+    for index in range(7):
+        atom_payload = {
+            "atom_id": f"atom-{index}",
+            "source_unit_id": f"unit-{index}",
+            "source_projection_sha256": "1" * 64,
+            "source_field": "content",
+            "raw_start": 0,
+            "raw_end": len(body),
+            "raw_slice_sha256": "2" * 64,
+            "text": body,
+            "role": "paragraph",
+        }
+        atoms.append(ContentAtomV4(**atom_payload, sha256=canonical_sha256_v4(atom_payload)))
+    atom_payload = {"projection_sha256": "1" * 64, "atoms": tuple(atoms)}
+    atom_set = ContentAtomSetV4(**atom_payload, canonical_sha256=canonical_sha256_v4(atom_payload))
+
+    # One header (anchor) + six cells: 1 heading, 3 left, 3 right... with
+    # secondary round-robin over (left, right, support) the support lane
+    # receives >=2 fragments and exercises the stacked bottom.
+    role_list = ("table_header",) + ("table_cell",) * 6
+    fragments = tuple(
+        SemanticFragmentV4(
+            fragment_id=f"fragment-{index}",
+            source_atom_id=f"atom-{index}",
+            start=0,
+            end=len(body),
+            exact_text=body,
+            semantic_role=role_list[index],
+            sequence_index=index,
+        )
+        for index in range(7)
+    )
+    semantic_payload = {
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+        "fragments": fragments,
+        "groups": (),
+    }
+    semantic = SemanticContentModelV4(
+        **semantic_payload, canonical_sha256=canonical_sha256_v4(semantic_payload)
+    )
+
+    refs = tuple(f"fragment-{index}" for index in range(7))
+    page_payload = {
+        "page_id": "page-support",
+        "sequence": 1,
+        "narrative_role": "对比",
+        "beat_ref": "beat-support",
+        "fragment_refs": refs,
+        "visual_priority": (refs[1],),
+        "density_budget": "high",
+        "preferred_compositions": ("comparison_grid",),
+        "forbidden_patterns": (),
+        "asset_directives": (),
+        "continuity_with_previous": "none",
+    }
+    page = PageBriefV4(**page_payload, canonical_sha256=canonical_sha256_v4(page_payload))
+
+    beat = NarrativeBeatV4(
+        beat_id="beat-support", sequence=1, task_kind="comparison",
+        fragment_refs=refs, task="support stack test",
+    )
+    filler = tuple(
+        NarrativeBeatV4(
+            beat_id=f"beat-s-{index}", sequence=index + 2, task_kind="comparison",
+            fragment_refs=("fragment-0",), task="f",
+        ).model_dump(mode="python")
+        for index in range(4)
+    )
+    narrative_payload = {
+        "template_family": "pink_red",
+        "page_count": 5,
+        "beats": (beat.model_dump(mode="python"), *filler),
+        "density_curve": ("high", "medium", "high", "medium", "high"),
+        "variation_strategy": "v",
+        "continuity_strategy": "c",
+        "art_direction": "a",
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+    }
+    narrative_payload.pop("canonical_sha256", None)
+    narrative = CarouselNarrativeV4(
+        **narrative_payload, canonical_sha256=canonical_sha256_v4(narrative_payload)
+    )
+
+    roles = {f.fragment_id: f.semantic_role for f in semantic.fragments}
+    program = build_layout_program(
+        page, "comparison_grid", family="pink_red",
+        narrative=narrative, fragment_roles=roles,
+    )
+    support = [p for p in program.fragment_placements if p.region_id == "support"]
+    assert len(support) >= 2, "fixture must stack the support lane"
+
+    compiled = compile_layout(
+        program,
+        LayoutCompilerInputsV4(
+            page_brief=page,
+            semantic_content_model=semantic,
+            content_atom_set=atom_set,
+            asset_manifest=AssetManifest(items=()),
+            candidate_id="candidate-a",
+            revision=1,
+            run_id="run-a",
+            visual_direction_plan=import_direction_plan_for(page, semantic, atom_set, narrative, "pink_red"),
+        ),
+    )
+    assert compiled.scene.elements
+
+
+def test_non_anchor_display_fragments_prefer_wide_support_region():
+    """Run 2026-09-23T0210 (page-01): round-robin sent the 44-char cover
+    fragment into editorial_hero's 240px accent lane where no font size
+    could fit it. Non-anchor display-class fragments (cover copy beside the
+    title anchor) belong in the wide support region, not the narrow accent."""
+    from src.schemas.v4.direction import (
+        CarouselNarrativeV4,
+        NarrativeBeatV4,
+        PageBriefV4,
+    )
+    from src.schemas.v4.semantic import SemanticContentModelV4, SemanticFragmentV4
+    from src.schemas.v4.content import ContentAtomSetV4, ContentAtomV4, canonical_sha256_v4
+    from src.nodes.v4.composition import build_layout_program
+    from src.visual_design.v4.compiler import LayoutCompilerInputsV4, compile_layout
+    from tests.visual_design.v4.test_compiler import _direction_plan_for as plan_for
+
+    roles = ("title", "cover")
+    texts = ("早起脸颊枕头压痕？", "离出门只剩20分钟，脸颊一道枕头压痕？时间线排好了：五分钟三步平复再上妆，通勤不慌张。")
+    atoms = []
+    for index in range(2):
+        payload = {
+            "atom_id": f"atom-{index}",
+            "source_unit_id": f"unit-{index}",
+            "source_projection_sha256": "1" * 64,
+            "source_field": "content",
+            "raw_start": 0,
+            "raw_end": len(texts[index]),
+            "raw_slice_sha256": "2" * 64,
+            "text": texts[index],
+            "role": roles[index],
+        }
+        atoms.append(ContentAtomV4(**payload, sha256=canonical_sha256_v4(payload)))
+    atom_payload = {"projection_sha256": "1" * 64, "atoms": tuple(atoms)}
+    atom_set = ContentAtomSetV4(**atom_payload, canonical_sha256=canonical_sha256_v4(atom_payload))
+
+    fragments = tuple(
+        SemanticFragmentV4(
+            fragment_id=f"fragment-{index}",
+            source_atom_id=f"atom-{index}",
+            start=0,
+            end=len(texts[index]),
+            exact_text=texts[index],
+            semantic_role=roles[index],
+            sequence_index=index,
+        )
+        for index in range(2)
+    )
+    semantic_payload = {
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+        "fragments": fragments,
+        "groups": (),
+    }
+    semantic = SemanticContentModelV4(
+        **semantic_payload, canonical_sha256=canonical_sha256_v4(semantic_payload)
+    )
+
+    refs = ("fragment-0", "fragment-1")
+    page_payload = {
+        "page_id": "page-cover",
+        "sequence": 1,
+        "narrative_role": "封面",
+        "beat_ref": "beat-cover",
+        "fragment_refs": refs,
+        "visual_priority": (refs[0],),
+        "density_budget": "medium",
+        "preferred_compositions": ("editorial_hero",),
+        "forbidden_patterns": (),
+        "asset_directives": (),
+        "continuity_with_previous": "none",
+    }
+    page = PageBriefV4(**page_payload, canonical_sha256=canonical_sha256_v4(page_payload))
+    beat = NarrativeBeatV4(
+        beat_id="beat-cover", sequence=1, task_kind="cover_hook",
+        fragment_refs=refs, task="cover",
+    )
+    filler = tuple(
+        NarrativeBeatV4(
+            beat_id=f"beat-c-{index}", sequence=index + 2, task_kind="context",
+            fragment_refs=("fragment-0",), task="f",
+        ).model_dump(mode="python")
+        for index in range(4)
+    )
+    narrative_payload = {
+        "template_family": "pink_red",
+        "page_count": 5,
+        "beats": (beat.model_dump(mode="python"), *filler),
+        "density_curve": ("medium",) * 5,
+        "variation_strategy": "v",
+        "continuity_strategy": "c",
+        "art_direction": "a",
+        "content_atom_set_sha256": atom_set.canonical_sha256,
+    }
+    narrative_payload.pop("canonical_sha256", None)
+    narrative = CarouselNarrativeV4(
+        **narrative_payload, canonical_sha256=canonical_sha256_v4(narrative_payload)
+    )
+
+    fragment_roles = {f.fragment_id: f.semantic_role for f in semantic.fragments}
+    program = build_layout_program(
+        page, "editorial_hero", family="pink_red",
+        narrative=narrative, fragment_roles=fragment_roles,
+    )
+    placements = {p.fragment_ref: p.region_id for p in program.fragment_placements}
+    assert placements["fragment-0"] == "hero"
+    assert placements["fragment-1"] == "support", placements
+
+    compiled = compile_layout(
+        program,
+        LayoutCompilerInputsV4(
+            page_brief=page,
+            semantic_content_model=semantic,
+            content_atom_set=atom_set,
+            asset_manifest=AssetManifest(items=()),
+            candidate_id="candidate-a",
+            revision=1,
+            run_id="run-a",
+            visual_direction_plan=plan_for(page, semantic, atom_set, narrative, "pink_red"),
+        ),
+    )
+    assert compiled.scene.elements

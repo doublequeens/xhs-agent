@@ -102,6 +102,7 @@ class FinalPolicyAttestationV4(_FrozenPublishingV4):
     decision_reference_canonical_sha256: StrictStr
     workspace_reference_canonical_sha256: StrictStr
     human_review_decision: Mapping[StrictStr, Any]
+    copy_review_decision_sha256: StrictStr | None = Field(default=None, exclude_if=lambda value: value is None)
     canonical_sha256: StrictStr
 
     @field_validator("human_review_decision")
@@ -140,6 +141,11 @@ class FinalPolicyAttestationV4(_FrozenPublishingV4):
     @classmethod
     def hashes(cls, value: str, info) -> str:
         return _sha_value(value, info.field_name)
+
+    @field_validator("copy_review_decision_sha256")
+    @classmethod
+    def copy_hash(cls, value):
+        return None if value is None else _sha_value(value, "copy_review_decision_sha256")
 
     @model_validator(mode="after")
     def integrity(self) -> "FinalPolicyAttestationV4":

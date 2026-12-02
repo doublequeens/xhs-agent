@@ -9,7 +9,7 @@
 - 根据 domain、subdomain 和 focus keyword 生成面向明确人群的内容选题。
 - 通过记忆和可选证据检索减少重复，执行内容与合规策略检查。
 - 把规范文案原子化为不可变 `ContentAtomSetV4` 并建立 `ContentLock`，再由语义建模和视觉作者化决定分页、art direction 与素材需求。
-- 解析外部素材（Pexels/Unsplash 搜索、Gemini 图像生成），绑定 provider、许可、路径、哈希和事务证据。
+- 解析外部素材（Pexels/Unsplash 搜索、Gemini 图像生成），绑定 provider、许可、路径、哈希和事务证据。生成请求按尺寸和方向选择最小可用的原生 1K/2K/4K；更大尺寸可能增加成本，生成结果仍须通过实际像素检查。
 - 由 `composition_planning` 选择类型化 Composition Grammar，`layout_compiler` 确定性生成 scene graph，经 Q2 Design Plan QA、通用 scene→HTML 编译器和 Q3 Render QA 输出 5–18 张 1080×1440 PNG 和 contact sheet。
 - Visual Critic 做多模态审美复核，最多自动修订两轮。
 - 在 Human Review 暂停，允许人工批准、按现代 schema 编辑可见文字、替换图片或反馈设计。
@@ -43,13 +43,17 @@ set +a
 | --- | --- |
 | `ZHIPUAI_API_KEY` | `glm` 默认模型 provider |
 | `GEMINI_API_KEY` | `gemini` provider；也是视觉导演/页面设计/视觉复核与图像生成（`gemini-3.1-flash-image`）的密钥 |
-| `GEMINI_VISUAL_MODEL` | 视觉 AI 模型名，固定为 `gemini-3.1-flash-image` |
+| `GEMINI_VISUAL_MODEL` | 视觉 AI 模型名，固定为 `gemini-3.1-flash-image`（图像生成） |
+| `GEMINI_AUTHORING_MODEL` | 可选：v4 结构化文本路径（语义/授权/审美批评）专用模型，默认 `gemini-flash-latest`；未设置时回退到 `GEMINI_VISUAL_MODEL`（见 `docs/architecture/semantic-judgments.md` 同期的模型拆分说明） |
 | `DEEPSEEK_API_KEY` | `deepseek` provider |
 | `TAVILY_API_KEY` | 需要证据检索的主题 |
 | `PEXELS_API_KEY` | 外部素材解析的 Pexels provider |
 | `UNSPLASH_ACCESS_KEY` | 外部素材解析的 Unsplash provider |
+| `TYPE_SAFE_API_KEY` | 可选：TypeSafe（jev）语义判断层（路由/去重/证据），见 `docs/architecture/semantic-judgments.md`。与其他变量不同，未导出时会回退读取仓库 `.env`；未配置时语义层完全关闭 |
+| `TYPE_SAFE_SEMANTIC` | 设为 `0` 强制关闭 TypeSafe 语义判断层（测试隔离也用它） |
 | `RUN_LIVE_ASSET_PROVIDER_TESTS` | 设为 `1` 才启用真实 Pexels/Unsplash 搜索测试；默认关闭 |
 | `RUN_LIVE_VISUAL_AI_TESTS` | 设为 `1`（且配置 `GEMINI_API_KEY`）才启用 Gemini 结构化视觉与图像生成测试；默认关闭 |
+| `RUN_LIVE_TYPESAFE_TESTS` | 设为 `1`（且配置 `TYPE_SAFE_API_KEY`）才启用 TypeSafe 语义层 live smoke 测试；默认关闭 |
 
 ## 运行 Agent
 
@@ -75,13 +79,13 @@ python main.py --runs --verbose
 恢复任务可以传 run ID 或完整 thread ID：
 
 ```bash
-python main.py --resume <run_id-or-thread_id> --review-reference reference.json  # WAITING_HUMAN v4
-python main.py --thread-id <thread_id>  # non-human-waiting recovery
+python main.py --resume <run_id-or-thread_id>  # 包括等待人工审核的任务
+python main.py --thread-id <thread_id>  # 恢复指定任务
 ```
 
-如果不传 `--new`、`--resume` 或 `--thread-id`，CLI 会在有可恢复任务时显示列表并要求选择；没有可恢复任务时会创建新任务。`--resume` 不带值也会进入同一选择流程。`--topic_num` 控制主题信号数量，默认值为 `5`；`--provider` 支持 `glm`、`gemini`、`deepseek`。等待人工审核的 v4 run 必须使用显式 `--resume RUN --review-reference reference.json`，引用由 `--review-submit` 输出并经 `--review-verify` 验证。
+如果不传 `--new`、`--resume` 或 `--thread-id`，CLI 会在有可恢复任务时显示列表并要求选择；没有可恢复任务时会创建新任务。`--resume` 不带值也会进入同一选择流程。`--topic_num` 控制主题信号数量，默认值为 `5`；`--provider` 选择内容模型（默认 `glm`），`--review-provider` 选择 R1/R2 模型（默认 `deepseek`）；两者都支持 `glm`、`gemini`、`deepseek`。内容或视觉生产前需配置两者对应的 API key，并配置 v4 视觉生产必需的 `GEMINI_API_KEY`；已通过源与字节验证的最终视觉批准可以无模型 key 继续，修订仍需相应密钥。provider 写入 checkpoint，恢复时沿用；显式传入不同 provider 会报错，旧 checkpoint 缺失配置时使用显式参数或以上默认值。列表和本地审核命令不需要模型 key。等待人工审核时可直接使用 `--resume RUN` 重新查看预览并输入决定。
 
-新建任务只走当前生产 `llm_scene_v4`。紧急停止新建任务时设置
+新建任务只走当前生产 `llm_scene_v4`，v5 实验选择环境变量不能用于新建生产任务。恢复时以现有 run 身份为准，仅支持 v4 production。紧急停止新建任务时设置
 `XHS_AGENT_DISABLE_NEW_RUNS=1`；它会在生成 thread ID 或写入 run registry 之前拒绝
 `--new`、交互式 `n` 和“没有可恢复任务时自动新建”三条路径。变量只能是 `0` 或 `1`，
 其他值也会 fail-closed。`--runs`、`--resume`、`--thread-id`、`--clear`、`--clear-all`
@@ -89,18 +93,15 @@ python main.py --thread-id <thread_id>  # non-human-waiting recovery
 
 ## 工作流与人工审核
 
-生产路径从 domain routing、记忆和趋势信号开始，经过选题、角度、写作、标题、R1/R2 检查到达 assembler；assembler 之后进入 `llm_scene_v4` 动态视觉链：语义建模、视觉作者化、构图与布局、Q0–Q3 硬门、通用 scene 渲染、Render QA、Visual Critic，然后进入 Human Review、Final Guard 和 `content_writer`。详细节点、修订回路和合同见：
+生产路径从 domain routing、记忆和趋势信号开始，经过选题、角度、写作、标题、R1/R2 检查到达 assembler；assembler 之后先进行文案审核，再进入 `llm_scene_v4` 动态视觉链：语义建模、视觉作者化、构图与布局、Q0–Q3 硬门、通用 scene 渲染、Render QA、Visual Critic，然后进入 Human Review、Final Guard 和 `content_writer`。详细节点、修订回路和合同见：
 
 - [当前工作流](docs/architecture/workflow.md)
 - [编辑图文契约](docs/architecture/editorial-contracts.md)
 - [持久化、素材与发布安全](docs/architecture/persistence-and-assets.md)
 
-Human Review 是显式中断，统一在所有硬 QA 和审美复核完成后进行一次。v4 不再使用交互式 `yes`/`edit`/`no` 问卷：先用本地 graph-free review CLI 物化并查看 workspace，再提交 bounded intent，保存 append-only decision reference，最后以 `--resume RUN --review-reference reference.json` 通过生产图恢复。可见文字编辑会清除 atoms 和全部 v4 下游合同，重新经过 R2、assembler 和 content_atomizer。设计反馈走 typed revision；图片替换走 asset_resolver 重新解析并重做下游 QA。Final Guard 仍会在人工审核之后再次检查，硬 QA 永远不能被强制放行。
+生产运行有两个终端审核门：assembler 后先审核文案，视觉生成和 Q0–Q4 后再审核整套图片。终端打印经验证的本地预览 URI；输入 `YES` 通过，输入 `NO` 后必须填写修改意见。文案修改回到 R2 和 assembler 并重新审核；视觉修改开启新的人工修订轮次并重新审核。Q4 未通过时终端列出问题，`YES` 明确接受这些审美问题；Q0–Q3 硬门不能覆盖。EOF、Ctrl-C 或非交互终端保留等待状态，使用 `python main.py --resume <run_id-or-thread_id>` 继续。视觉 `YES` 无需模型密钥；文案 `YES` 需 Gemini，文案修改需内容和审核模型密钥，视觉修改需 Gemini。
 
-## 恢复中断任务
-
-`WAITING_HUMAN` v4 任务恢复时必须显式传入已验证的 `--review-reference reference.json`；Human Review 会重开既有 append-only 决定，不会重复追加。
-
+高级视觉审核仍可使用 graph-free review CLI 提交结构化动作，并用 `--resume RUN --review-reference reference.json` 恢复已验证的决定。可见文字编辑会清除下游合同并回 R2；图片替换重新解析素材并重做 QA。Final Guard 在视觉审核后再次检查。
 LangGraph 状态保存在 `checkpoints.sqlite`，CLI 友好的任务索引保存在 `data/agent_runs.sqlite`。发生 request timeout、终端中断或人工审核暂停时，不要删除、迁移或重建当前 v4 状态；重新运行 `main.py`，用 `--runs` 选择任务，或直接使用 `--resume <run_id-or-thread-id>`。每个动态视觉合同成功生成后立即 checkpoint；恢复时从最后一个完整且哈希一致的合同继续，不重复已完成的下载或图片生成事务。视觉阶段的 `VisualExecutionInterrupted` 也允许 `--resume`。旧 v1/v2/v3 checkpoint 不支持当前生产恢复；确认不再需要后用户可以自行删除，系统不会迁移或重建旧状态。
 
 ## 发布产物
@@ -136,7 +137,7 @@ outputs/publish/<date>-<run_id>-<title>/
 `llm_scene_v4` 是生产视觉链（语义建模 → 作者化 → 构图/布局 → Q0–Q3 硬门 → 盲评审美 → 哈希绑定人工审核 → Final Guard）。正常 CLI 不提供 `--visual-workflow` 或 `--shadow-v4-from`，也没有 `--campaign` 选项；新 run 默认且只能创建 v4。`--campaign` 只存在于 `tests/integration/render_v4_shadow_review.py`，仅供另行授权的 G4 shadow 比较工具使用。v4 的命令面：
 
 ```bash
-# v4 人工审核（WAITING_HUMAN 后的本地 review CLI，graph-free）
+# 高级视觉审核（可选的本地 graph-free review CLI）
 python main.py --review-materialize <run>
 python main.py --review-show <run>
 python main.py --review-submit <run> --review-intent intent.json > reference.json
@@ -144,7 +145,7 @@ python main.py --review-verify <run> --review-reference reference.json
 python main.py --resume <run> --review-reference reference.json
 ```
 
-v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 先封存不可变 `human-review-intent.json`，再追加单一的 `human-review-decision.json`，两者位于 revision root 而不在可变的 review 树内。该命令向 stdout 输出 decision reference，因此示例将它保存为 `reference.json`。相同 intent 可在“已封存、尚未追加决定”的崩溃窗口安全重试；不同或并发的终局 intent 会 fail-closed，不会覆盖先前记录。`--review-verify` 重开决定、封存 intent 和所有绑定字节，随后必须把同一个 reference 文件传给 `--resume`。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
+v4 的人工审核在本地 review workspace（`file://.../review/index.html`）完成；`--review-submit` 先封存不可变 `human-review-intent.json`，再追加单一的 `human-review-decision.json`，两者位于 revision root 而不在可变的 review 树内。该命令向 stdout 输出 decision reference，因此示例将它保存为 `reference.json`。相同 intent 可在“已封存、尚未追加决定”的崩溃窗口安全重试；不同或并发的终局 intent 会 fail-closed，不会覆盖先前记录。`--review-verify` 重开决定、封存 intent 和所有绑定字节，使用该高级路径时把同一个 reference 文件传给 `--resume`。shadow 评估工件只写 `outputs/shadow/`，绝不写发布目录、记忆或 Chroma。详细架构见 [workflow 文档](docs/architecture/workflow.md) 的“版本选择与 llm_scene_v4”章节。
 
 G5 生产 cutover 已完成：新 run 只能创建 v4，实际 Human Review 恢复、Final Guard、SQLite/Chroma 持久化和发布导出已经 clean-room 验证。这不代表 G4 比较战役已执行或通过：G4 仍是另行授权的 shadow 比较工作，当前没有 comparative baseline。项目所有者已授权直接切换到 v4；v3 物理代码、旧 checkpoint 迁移边界和 v3-only 测试的退休是后续独立计划。
 

@@ -243,7 +243,7 @@ def test_v4_fatal_and_exhausted_are_not_ordinary_resumable(registry):
     } == {"waiting", "retry", "running"}
 
 
-def test_v3_resumability_still_uses_legacy_status_projection(registry):
+def test_v3_is_not_offered_for_normal_resume(registry):
     registry.create_run("v3-running", workflow_version="llm_scene_v3", status="running")
     registry.create_run("v3-interrupted", workflow_version="llm_scene_v3", status="interrupted")
     registry.create_run("v3-awaiting", workflow_version="llm_scene_v3", status="awaiting_review")
@@ -251,7 +251,7 @@ def test_v3_resumability_still_uses_legacy_status_projection(registry):
 
     assert {
         run.thread_id for run in registry.list_resumable()
-    } == {"v3-running", "v3-interrupted", "v3-awaiting"}
+    } == set()
 
 
 def test_creation_projects_status_and_execution_state_in_both_directions(registry):
@@ -485,3 +485,10 @@ def test_public_workflow_projection_constants_are_available():
     assert hasattr(run_registry, "ExecutionState")
     assert run_registry.EXECUTION_TO_LEGACY_STATUS["FAILED_FATAL"] == "interrupted"
     assert run_registry.LEGACY_STATUS_TO_EXECUTION["awaiting_review"] == "WAITING_HUMAN"
+
+
+def test_resumable_excludes_v5_and_shadow(registry):
+    registry.create_run("v5", workflow_version="llm_scene_v5", execution_state="RUNNING")
+    registry.create_run("shadow", workflow_version="llm_scene_v4", run_mode="shadow", execution_state="RUNNING")
+    registry.create_run("production", workflow_version="llm_scene_v4", execution_state="RUNNING")
+    assert [run.thread_id for run in registry.list_resumable()] == ["production"]

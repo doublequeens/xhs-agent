@@ -13,6 +13,23 @@ from typing import Any
 _PAGE_FRAGMENT_BUDGETS = {"low": 6, "medium": 9, "high": 14}
 _PAGE_CHARACTER_BUDGETS = {"low": 200, "medium": 320, "high": 480}
 
+# The character budget approximates RENDERED volume. Table grids render far
+# denser than the same characters as paragraphs (runs 2026-09-20: five
+# candidates died on whole-table pages the compiler could actually place),
+# so table-role characters count at a discount. True geometry overflow is
+# still caught deterministically by the layout compiler at Q2.
+TABLE_CHARACTER_WEIGHT_V4 = 0.5
+_TABLE_ROLES = frozenset(
+    {"table_header", "table_row", "table_cell", "comparison_label", "comparison_value"}
+)
+
+
+def effective_fragment_chars_v4(fragment: Any) -> int:
+    """Characters of one fragment weighted by its rendered density class."""
+    role = getattr(fragment, "semantic_role", None)
+    weight = TABLE_CHARACTER_WEIGHT_V4 if role in _TABLE_ROLES else 1.0
+    return int(len(getattr(fragment, "exact_text", "")) * weight)
+
 from src.schemas.content_lock import ContentLock
 from src.schemas.v4.content import ContentAtomSetV4, canonical_sha256_v4
 from src.schemas.v4.direction import (
@@ -30,6 +47,7 @@ from src.schemas.v4.direction import (
     VisualDirectionPlanV4,
     contains_forbidden_visible_copy,
 )
+from src.visual_design.v4.tokens import DENSITY_LEVEL_VALUES_V4, get_family_tokens
 from src.schemas.v4.semantic import (
     SemanticContentModelV4,
     SemanticFragmentV4,
@@ -723,6 +741,33 @@ def evaluate_authoring(
                     message="all authoring contracts must use one template family",
                 ),
             )
+        if families:
+            # The prompt (rule 9) already exposes density_envelope_levels via
+            # family_constraints; this is the deterministic hard-gate twin.
+            # Run 2026-09-20T134447: green_catalog (0.45-0.85) + a 'low' page
+            # slipped past Q1 and crashed composition planning unrecoverably
+            # (family envelopes are grammar-independent, so no fallback
+            # grammar could ever place the page).
+            family = families[0][1]
+            family_envelope = get_family_tokens(family).density_envelope
+            allowed_levels = tuple(
+                level
+                for level, value in DENSITY_LEVEL_VALUES_V4.items()
+                if family_envelope.low <= value <= family_envelope.high
+            )
+            if any(page.density_budget not in allowed_levels for page in pages):
+                _append_unique(
+                    issues,
+                    _issue(
+                        "FAMILY_DENSITY_OUT_OF_ENVELOPE",
+                        location="page_brief_set.pages.density_budget",
+                        message=(
+                            "page density budgets must stay within family "
+                            f"'{family}' density envelope "
+                            f"(allowed levels: {', '.join(allowed_levels)})"
+                        ),
+                    ),
+                )
 
         # Hash bindings are compared rather than trusted, including the
         # optional top-level source bindings carried by PageBriefSet.
@@ -827,7 +872,7 @@ def evaluate_authoring(
                 # catching the obvious overloads here turns them into an
                 # actionable REPAGINATE revision instead of a hard interrupt.
                 owned_characters = sum(
-                    len(fragments_by_id[ref].exact_text)
+                    effective_fragment_chars_v4(fragments_by_id[ref])
                     for ref in page.fragment_refs
                     if ref in fragments_by_id
                 )

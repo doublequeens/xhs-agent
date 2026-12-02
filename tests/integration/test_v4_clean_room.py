@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+
+import pytest
 from pathlib import Path
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -17,17 +19,11 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 import main
 import src.graph_v4 as graph_v4_module
 from memory.memory_manager import XHSMemoryManager
-from src.nodes.v4 import content_writer as v4content_writer
-from src.nodes.v4 import critic as v4critic
+from src.nodes.v4 import content_writer as v4content_writer, copy_review
 from src.checkpoint_serde import checkpoint_serializer
 import src.publishing.v4_artifacts as v4_artifacts_module
 from src.review.v4_workspace import read_review_intent
-from src.run_registry import RunRegistry
-from src.schemas.v4.critique import (
-    AestheticIssueV4,
-    CarouselAestheticEvaluationV4,
-    SetAestheticEvaluationV4,
-)
+from src.run_registry import RunRegistry, RunRegistryError
 from tests.integration.v4_harness import V4Harness, approved_terminal_state
 
 
@@ -45,13 +41,21 @@ class _CleanRoomVectorMemory:
             "metadata": dict(metadata),
         }
 
-    def get(self, *, ids: list[str]) -> dict[str, list[str]]:
-        return {"ids": [content_id for content_id in ids if content_id in self.rows]}
+    def add_content_if_absent(self, *, content_id: str, embedding_text: str, metadata: dict) -> None:
+        if content_id not in self.rows:
+            self.upsert_content(content_id=content_id, embedding_text=embedding_text, metadata=metadata)
+
+    def get(self, *, ids: list[str], include=None) -> dict:
+        rows = [self.rows[content_id] for content_id in ids if content_id in self.rows]
+        return {"ids": [row["content_id"] for row in rows],
+                "documents": [row["embedding_text"] for row in rows],
+                "metadatas": [row["metadata"] for row in rows]}
 
 
 def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: Path):
     """Prove a fresh v4 identity can review, resume, publish and persist."""
 
+    monkeypatch.setattr(copy_review, "COPY_REVIEW_ROOT", tmp_path / "copy-review")
     checkpoint_path = tmp_path / "checkpoints.sqlite"
     registry = RunRegistry(tmp_path / "agent_runs.sqlite")
     thread_id = "clean-room-v4-001"
@@ -85,53 +89,14 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
     )
 
     harness = V4Harness(monkeypatch, tmp_path / "graph", thread_id=thread_id)
-    harness._install_stubs(critic_passes=True)
-    current_critique = harness.inputs.visual_critique
-    issue = AestheticIssueV4.create(
-        severity="major",
-        dimension="rhythm",
-        page_ids=(current_critique.pages[0].page_id,),
-        evidence="页面之间的节奏重复，缺少有效变化",
-    )
-    failed_set = SetAestheticEvaluationV4.create(
-        rhythm=60,
-        repetition=90,
-        family_consistency=90,
-        cover_body_consistency=90,
-        issues=(issue,),
-    )
-    failed_critique = CarouselAestheticEvaluationV4.create(
-        render_manifest_sha256=current_critique.render_manifest_sha256,
-        render_qa_result_sha256=current_critique.render_qa_result_sha256,
-        page_brief_set_sha256=current_critique.page_brief_set_sha256,
-        semantic_content_model_sha256=current_critique.semantic_content_model_sha256,
-        authoring_model_identity=current_critique.authoring_model_identity,
-        evaluator_model_identity=current_critique.evaluator_model_identity,
-        pages=current_critique.pages,
-        set_evaluation=failed_set,
-    )
-
-    def failed_critic(_state, **_kwargs):
-        return {
-            "visual_critique_v4": failed_critique,
-            "visual_critique": failed_critique,
-            "normalized_failures_v4": (),
-            "route": "human_review",
-            "visual_route": "human_review",
-            "critic_route": "human_review",
-        }
-
-    monkeypatch.setattr(v4critic, "aesthetic_critic_node", failed_critic)
-    # The v4 production graph normally sends a failed Q4 back through its
-    # typed revision budget before Human Review.  This clean-room harness
-    # supplies the deterministic terminal-attention seam so the real review
-    # and Final Guard boundaries can exercise AESTHETIC_OVERRIDE offline.
-    monkeypatch.setattr(v4critic, "route_after_aesthetic_critic", lambda _state: "human_review")
+    harness._install_stubs(critic_passes=False)
+    original_lock_hash = harness.inputs.content_lock.canonical_sha256
     seed = approved_terminal_state(tmp_path / "seed")
     initial_state = harness.initial_state("production")
     initial_state.update(
         {
             "workflow_version": "llm_scene_v4",
+            "copy_review_required_v4": True,
             "domain": "beauty",
             "subdomain": "skincare",
             "focus_keyword": "夏季防晒",
@@ -156,8 +121,16 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
         # cannot fall through to the production Gemini factory.
         graph = graph_v4_module.create_graph_v4(
             checkpointer=checkpointer,
-            gateway=object(),
+            gateway=harness.gateway,
         )
+
+        responses = iter(["YES"])
+
+        def terminal_input(_prompt):
+            try:
+                return next(responses)
+            except StopIteration:
+                raise EOFError from None
 
         # Use the production stream loop so the registry records the real
         # WAITING_HUMAN lifecycle rather than a test-only status mutation.
@@ -167,12 +140,25 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
             config,
             registry=registry,
             thread_id=thread_id,
+            input_fn=terminal_input,
+            interactive=True,
         ) is None
         waiting = registry.get_by_thread_id(thread_id)
         assert waiting is not None
         assert waiting.workflow_version == "llm_scene_v4"
         assert waiting.execution_state == "WAITING_HUMAN"
-        assert graph.get_state(config).next == ("human_review",)
+        waiting_state = graph.get_state(config)
+        assert waiting_state.next == ("human_review",)
+        copy_approval = waiting_state.values["copy_review_approval_v4"]
+        copy_digest = copy_review.verify_copy_approval(waiting_state.values)
+        assert copy_approval["answer"] == "YES"
+        assert waiting_state.values["revision"] == 3
+        assert len(waiting_state.values["revision_history_v4"]) == 2
+        assert waiting_state.values["review_status"] == "visual_needs_attention"
+        assert waiting_state.values["content_lock"].canonical_sha256 == original_lock_hash
+        assert [revision for revision, _ in harness.authoring_reentries] == [2, 3]
+        assert all(request is not None for _, request in harness.authoring_reentries)
+        assert harness.inputs.artifact_paths.identity.revision_id == "revision-3"
 
         materialized_out: list[str] = []
         workspace = main.run_v4_review_cli(
@@ -221,6 +207,24 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
         )
         reference_path = tmp_path / "review-reference.json"
         reference_path.write_text(submit_out[0], encoding="utf-8")
+        from src.review import v4_decisions
+        actual_verifier = v4_decisions.verify_human_review_decision
+        verifier_calls = []
+
+        def counted_verifier(*args, **kwargs):
+            verifier_calls.append(1)
+            return actual_verifier(*args, **kwargs)
+
+        monkeypatch.setattr(v4_decisions, "verify_human_review_decision", counted_verifier)
+        forged = json.loads(submit_out[0])
+        forged["decision_canonical_sha256"] = "0" * 64
+        forged_path = tmp_path / "forged-reference.json"
+        forged_path.write_text(json.dumps(forged), encoding="utf-8")
+        with pytest.raises(RunRegistryError):
+            main.run_v4_review_cli(
+                main.parse_cli_args(["--review-verify", thread_id, "--review-reference", str(forged_path)]),
+                registry, checkpoint_path=checkpoint_path, output_fn=lambda _: None,
+            )
         verified_out: list[str] = []
         verified = main.run_v4_review_cli(
             main.parse_cli_args(
@@ -235,6 +239,7 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
             checkpoint_path=checkpoint_path,
             output_fn=verified_out.append,
         )
+        assert verifier_calls
         assert verified.run_id == thread_id
         verified_summary = json.loads(verified_out[0])
         assert verified_summary["workflow_version"] == "llm_scene_v4"
@@ -272,11 +277,16 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
                 str(reference_path),
             ],
         )
+        for key in ("ZHIPUAI_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY"):
+            monkeypatch.delenv(key, raising=False)
         main.main()
         completed_state = graph.get_state(config)
         assert completed_state.next == ()
         assert completed_state.values["final_policy_attestation_v4"].passed is True
-        assert completed_state.values["current_node"] == "CONTENT_WRITER"
+        assert completed_state.values["copy_review_approval_v4"] == copy_approval
+        assert copy_review.verify_copy_approval(completed_state.values) == copy_digest
+        assert completed_state.values["final_policy_attestation_v4"].copy_review_decision_sha256 == copy_digest
+        assert completed_state.values["current_node"].lower() == "content_writer"
         assert completed_state.values["data_writed"] is True
         assert decision_record.read_bytes() == decision_record_bytes
 
@@ -284,6 +294,17 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
         assert len(attestation_paths) == 1
         attestation = json.loads(attestation_paths[0].read_text(encoding="utf-8"))
         assert attestation["workflow_version"] == "llm_scene_v4"
+        plan = json.loads((attestation_paths[0].parent / "carousel_design_plan.json").read_text(encoding="utf-8"))
+        assert plan["revision"] == 3
+        assert attestation["render_manifest_sha256"] == harness.inputs.render_manifest.canonical_sha256
+        package_root = attestation_paths[0].parent
+        for page in harness.inputs.render_manifest.pages:
+            exported = package_root / "pages" / f"{page.sequence:02d}-{page.page_id}.png"
+            assert exported.read_bytes() == (harness.inputs.artifact_paths.revision_root / page.path).read_bytes()
+        # Replay terminal side effects from the durable approved state.
+        writer(completed_state.values)
+        v4_artifacts_module.export_v4_publish_package(completed_state.values, publish_root=tmp_path / "publish")
+        assert len(list((tmp_path / "publish").rglob("publish-attestation.json"))) == 1
 
         with sqlite3.connect(tmp_path / "xhs_memory.db") as memory_connection:
             structured_count = memory_connection.execute(
@@ -297,7 +318,7 @@ def test_clean_room_new_review_resume_export_and_memory(monkeypatch, tmp_path: P
             completed = completed_registry.get_by_thread_id(thread_id)
             assert completed is not None
             assert completed.execution_state == "COMPLETED"
-            assert completed.last_node == "CONTENT_WRITER"
+            assert completed.last_node.lower() == "content_writer"
         finally:
             completed_registry.close()
     finally:

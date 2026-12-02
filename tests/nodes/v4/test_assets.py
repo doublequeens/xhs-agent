@@ -84,7 +84,7 @@ def _authored_state(*, required: bool = True):
 
 def _image_bytes() -> bytes:
     output = BytesIO()
-    Image.new("RGB", (300, 400), (180, 130, 120)).save(output, format="PNG")
+    Image.new("RGB", (1080, 1440), (180, 130, 120)).save(output, format="PNG")
     return output.getvalue()
 
 

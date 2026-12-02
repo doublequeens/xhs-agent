@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+# Run 2026-09-23T1016: single-fragment support lanes reserved 686px and
+# tripped LARGEST_TEXT_BLOCK_RATIO at 0.501 vs 0.46.
+_MAX_SUPPORT_TEXT_HEIGHT_V4 = 300.0
+
 import math
 
 from src.schemas.scene_graph import ImageElement, SceneElement
@@ -87,7 +91,22 @@ def solve_editorial_hero(context: CompilerContextV4) -> tuple[SceneElement, ...]
         # bottom rather than ending before the image starts.
         support_height = max(support_height, float(CANVAS_HEIGHT_V4 - SAFE_MARGIN_V4) - support_top)
     accent_top = support_top
-    accent_height = max(120.0, min(180.0, (asset_start - accent_top - 24.0) / max(1, len(accent_refs))))
+    # Run 2026-09-22T0226 (page_3): the accent region was registered at
+    # single-slot height while the stack occupied len(accent) x slot, so the
+    # second stacked element landed entirely below its bound region and the
+    # compiled page failed validation. Register the FULL stacked height and
+    # fail closed (typed DENSITY_EXCEEDED) when the 120px slot floor cannot
+    # fit the available lane.
+    accent_available = asset_start - accent_top - 24.0
+    accent_slot = max(120.0, min(180.0, accent_available / max(1, len(accent_refs))))
+    accent_stack_height = accent_slot * max(1, len(accent_refs))
+    if accent_stack_height > accent_available + 0.5:
+        raise LayoutCompilationError(
+            "DENSITY_EXCEEDED",
+            page_id=context.page_id,
+            region_id="accent",
+            evidence="accent region cannot retain minimum readable density",
+        )
     context.register_region_geometry(
         region_id="hero",
         role="primary",
@@ -113,7 +132,7 @@ def solve_editorial_hero(context: CompilerContextV4) -> tuple[SceneElement, ...]
         x=SAFE_MARGIN_V4 + context.width - 240.0,
         y=accent_top,
         width=240.0,
-        height=accent_height,
+        height=accent_stack_height,
     )
     if hero_refs:
         slot = hero_height / len(hero_refs)
@@ -159,7 +178,12 @@ def solve_editorial_hero(context: CompilerContextV4) -> tuple[SceneElement, ...]
                     x=SAFE_MARGIN_V4,
                     y=support_top + index * slot,
                     width=support_text_width,
-                    height=slot - 16.0,
+                    # Run 2026-09-23T1016 (page-001/009): one short support
+                    # fragment reserved the ENTIRE 686px lane and tripped
+                    # LARGEST_TEXT_BLOCK_RATIO at 0.501 vs 0.46. Cap the text
+                    # element's reservation; the region registration above
+                    # stays authoritative.
+                    height=min(slot - 16.0, _MAX_SUPPORT_TEXT_HEIGHT_V4),
                     region_id="support",
                 )
             )
@@ -169,9 +193,9 @@ def solve_editorial_hero(context: CompilerContextV4) -> tuple[SceneElement, ...]
                 context.text_element(
                     ref,
                     x=SAFE_MARGIN_V4 + context.width - 240.0,
-                    y=accent_top + index * accent_height,
+                    y=accent_top + index * accent_slot,
                     width=240.0,
-                    height=accent_height - 16.0,
+                    height=accent_slot - 16.0,
                     region_id="accent",
                     align="center",
                 )

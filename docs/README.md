@@ -11,6 +11,7 @@
 - `docs/architecture/workflow.md`：生产 LangGraph 和恢复路径。
 - `docs/architecture/editorial-contracts.md`：现代内容、视觉、审核和发布契约。
 - `docs/architecture/persistence-and-assets.md`：checkpoint、run registry、记忆、素材和发布持久化。
+- `docs/architecture/semantic-judgments.md`：assembler 前的 TypeSafe 语义判断层（路由、去重、证据）。
 - `docs/domain-profiles.md`：domain/profile 和安全策略。
 - `docs/metrics-collector.md`：指标采集器运行手册。
 - `docs/trend-collector.md`：趋势信号采集器运行手册。
@@ -32,6 +33,7 @@
 | LLM-directed dynamic visual production | `docs/superpowers/specs/2026-07-31-llm-directed-dynamic-visual-production-design.md` | `docs/superpowers/plans/2026-07-31-llm-directed-dynamic-visual-production.md` | 历史实施记录（已由 `llm_scene_v4` 取代） |
 | Constrained hybrid visual production v4 | `docs/superpowers/specs/2026-08-20-llm-scene-v4-visual-production-design.md` | `docs/superpowers/plans/2026-08-20-llm-scene-v4-visual-production.md` | 已实施；当前新 run 唯一生产路径为 `llm_scene_v4`。G4 比较战役未执行/未通过，项目所有者已授权无 comparative baseline 直接切换 |
 | Full-page generative visual production v5 | `docs/superpowers/specs/2026-09-14-llm-scene-v5-full-page-generative-design.md` | `docs/superpowers/plans/2026-09-14-llm-scene-v5-full-page-generative.md` | 执行中（Phase 1） |
+| Two-stage terminal human review | `docs/superpowers/specs/2026-10-29-terminal-two-stage-review.md` | `docs/superpowers/plans/2026-10-29-terminal-two-stage-review.md` | 已完成；完整离线验证 2734 通过、6 跳过，见 `docs/reviews/2026-10-30-two-stage-human-review.md` |
 | LLM timeout and retry guard | `docs/superpowers/specs/2026-07-22-llm-timeout-retry-guard-design.md` | `docs/superpowers/plans/2026-07-22-llm-timeout-retry-guard.md` | 已实施 |
 | Modern editorial integration tests | `docs/superpowers/specs/2026-07-22-modernize-stale-editorial-integration-tests-design.md` | `docs/superpowers/plans/2026-07-22-modernize-stale-editorial-integration-tests.md` | 已实施 |
 | Project documentation | `docs/superpowers/specs/2026-07-15-project-documentation-design.md` | `docs/superpowers/plans/2026-07-15-project-documentation.md` | 已实施；当前文档已同步 v4-only production cutover |

@@ -190,3 +190,54 @@ def test_composition_planning_node_selects_programs_and_fails_closed(tmp_path):
 
     with _pytest.raises(ValueError):
         composition_planning_node({"page_brief_set": inputs.page_brief_set})
+
+
+def test_composition_planning_routes_unplaceable_page_to_revision(tmp_path, monkeypatch):
+    """Run 2026-09-20T1637: page_2 fit no grammar (long paragraph over the
+    heading font floor + task_kind/grammar conflicts) and composition crashed
+    the run. An unplaceable page is an authoring-layer pagination defect; it
+    must surface as a typed revision (REPAGINATE) instead of a hard error."""
+    from src.nodes.v4 import composition as v4composition
+    from src.schemas.v4.revision import NormalizedFailureV4
+    from tests.review.test_v4_workspace import _inputs
+
+    inputs = _inputs(tmp_path, run_id="thread-1")
+    state = {
+        "visual_direction_plan": inputs.visual_direction_plan,
+        "page_brief_set": inputs.page_brief_set,
+        "content_atom_set": object(),
+        "semantic_content_model": object(),
+        "candidate_id": "candidate-1",
+        "run_id": "thread-1",
+    }
+
+    def no_fit(*args, **kwargs):
+        raise ValueError("DENSITY_EXCEEDED: cannot fit above the minimum font floor")
+
+    monkeypatch.setattr(v4composition, "build_layout_program", no_fit)
+
+    patch = v4composition.composition_planning_node(state)
+
+    assert patch["route"] == "revision"
+    assert patch["visual_route"] == "revision"
+    failures = patch["normalized_failures_v4"]
+    assert failures and all(
+        type(item) is NormalizedFailureV4
+        and item.fingerprint.node == "V4_AUTHORING_QA"
+        and item.fingerprint.failure_code == "PAGE_CONTENT_OVERSIZED"
+        for item in failures
+    )
+    assert len(failures) == len(inputs.page_brief_set.pages)
+
+
+def test_route_after_composition_v4_is_fail_closed():
+    from src.graph_v4 import route_after_composition_v4
+
+    assert route_after_composition_v4({"route": "layout_compiler"}) == "layout_compiler"
+    assert route_after_composition_v4({"route": "revision"}) == "revision"
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError):
+        route_after_composition_v4({"route": "asset_resolver"})
+    with _pytest.raises(ValueError):
+        route_after_composition_v4({})

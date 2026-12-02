@@ -79,7 +79,7 @@ def semantic_model(*, with_group: bool = False, fragment_roles: tuple[str, ...] 
 
 
 def briefs(*, densities: tuple[str, ...] | None = None, duplicate: bool = False):
-    densities = densities or ("low", "medium", "low", "medium", "low")
+    densities = densities or ("medium", "medium", "medium", "medium", "medium")
     pages = []
     for index, density in enumerate(densities, start=1):
         refs = (f"fragment-{index - 1}",)
@@ -552,3 +552,65 @@ def test_authoring_qa_rejects_asset_fragment_support_that_is_missing_or_cross_pa
     assert "ASSET_DIRECTIVE_FRAGMENT_CROSS_PAGE" in {
         issue.code for issue in result.issues
     }
+
+
+def test_authoring_qa_flags_density_outside_family_envelope():
+    """Regression for run xhs_conversation_20260920T134447 (interrupted at
+    composition): visual_authoring chose family green_catalog (envelope
+    0.45-0.85) but page-1 carried density_budget 'low' (0.25). The prompt
+    forbids it, yet nothing validated it deterministically, so composition
+    planning crashed unrecoverably. Q1 must catch it as a typed revision
+    failure so REPAGINATE can repair in budget."""
+    page_set = briefs(densities=("low", "medium", "medium", "medium", "medium"))
+    result = evaluate_authoring(
+        page_set, semantic_model(), narrative_for(page_set, family="green_catalog")
+    )
+    codes = {issue.code for issue in result.issues}
+    assert "FAMILY_DENSITY_OUT_OF_ENVELOPE" in codes
+    assert result.passed is False
+
+
+def test_authoring_qa_accepts_density_inside_family_envelope():
+    page_set = briefs(densities=("low", "medium", "medium", "medium", "medium"))
+    codes = {
+        issue.code
+        for issue in evaluate_authoring(
+            page_set, semantic_model(), narrative_for(page_set, family="soft_pink")
+        ).issues
+    }
+    assert "FAMILY_DENSITY_OUT_OF_ENVELOPE" not in codes
+
+
+def test_authoring_qa_envelope_check_skipped_without_family_source():
+    page_set = briefs(densities=("low", "low", "low", "low", "low"))
+    codes = {
+        issue.code
+        for issue in evaluate_authoring(page_set, semantic_model()).issues
+    }
+    assert "FAMILY_DENSITY_OUT_OF_ENVELOPE" not in codes
+
+
+def test_authoring_qa_weights_table_characters_by_rendered_density():
+    """Runs 2026-09-20 (5 candidates): whole-table pages kept tripping
+    PAGE_CONTENT_OVERSIZED and exhausting the budget. The character budget
+    approximates RENDERED volume, and a table grid renders roughly twice as
+    dense as the same characters as paragraphs — count table-role characters
+    at a discount so physically-plausible table pages pass Q1 (true geometry
+    overflow is still caught by the layout compiler at Q2 with its own
+    repair ladder)."""
+    from src.visual_design.v4.authoring_qa import (
+        TABLE_CHARACTER_WEIGHT_V4,
+        effective_fragment_chars_v4,
+    )
+
+    assert 0 < TABLE_CHARACTER_WEIGHT_V4 < 1
+
+    class _Fragment:
+        def __init__(self, text, role):
+            self.exact_text = text
+            self.semantic_role = role
+
+    plain = _Fragment("x" * 100, "paragraph")
+    cell = _Fragment("x" * 100, "table_cell")
+    assert effective_fragment_chars_v4(plain) == 100
+    assert effective_fragment_chars_v4(cell) == 100 * TABLE_CHARACTER_WEIGHT_V4

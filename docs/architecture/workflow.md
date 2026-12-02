@@ -13,7 +13,7 @@ domain_router -> domain_confirmation -> memory_retriever
 -> topic_signal_collector -> creative_brief_builder -> topic_ideator
 -> topic_diversity_filter -> angle_strategist -> novelty_guard
 -> virality_score -> evidence_brief -> outline_architect -> draft_writer
--> title_lab -> title_ranker -> decision_engine -> hashtag -> assembler
+-> title_lab -> title_ranker -> decision_engine -> hashtag -> assembler -> copy_review
 -> content_atomizer -> content_lock_builder -> semantic_modeling
 -> visual_authoring -> asset_resolver -> composition_planning
 -> layout_compiler -> design_plan_qa -> generic_scene_renderer
@@ -21,7 +21,9 @@ domain_router -> domain_confirmation -> memory_retriever
 -> human_review -> final_policy_guard -> content_writer
 ```
 
-其中 `decision_engine` 根据决策结果进入 R1 reflector 或 R2 compliance，检查通过后才到 hashtag，R1/R2 结果回到 decision engine。Assembler 之后进入 v4 动态视觉链：内容原子化、内容锁定、Q0/Q1 语义与作者化、素材解析、构图布局、Q2 Design Plan QA、通用 scene 渲染、Q3 Render QA、Visual Critic，然后进入 Review Workspace、Human Review、Final Guard 与 `content_writer`。
+上图为 production；受控 shadow 从 assembler 直接进入内容原子化。
+
+其中 `decision_engine` 根据决策结果进入 R1 reflector 或 R2 compliance，检查通过后才到 hashtag，R1/R2 结果回到 decision engine。Assembler 之后先进入文案人工审核，通过后进入 v4 动态视觉链：内容原子化、内容锁定、Q0/Q1 语义与作者化、素材解析、构图布局、Q2 Design Plan QA、通用 scene 渲染、Q3 Render QA、Visual Critic，然后进入 Review Workspace、Human Review、Final Guard 与 `content_writer`。
 
 ## 动态视觉修订回路
 
@@ -37,7 +39,7 @@ domain_router -> domain_confirmation -> memory_retriever
 
 ## 运行和恢复
 
-`main.py` 使用 `data/agent_runs.sqlite` 展示可恢复任务，并以 `thread_id` 读取 `checkpoints.sqlite` 中的 LangGraph 状态。运行中断、等待审核或进程异常后，可以通过 `python main.py --resume` 选择普通可恢复任务，也可以用 run ID 或 thread ID 指定恢复。`WAITING_HUMAN` 是例外：必须使用显式 `--resume RUN --review-reference reference.json`。v4 的类型化合同、revision history 和失败预算随图状态 checkpoint；每个消费边界会从 canonical JSON 重建并重算哈希，而不仅信任序列化后的对象类型。素材下载、生成和渲染字节依赖 revision 目录中的事务证据与 SHA-256 绑定恢复。
+`main.py` 使用 `data/agent_runs.sqlite` 展示可恢复任务，并以 `thread_id` 读取 `checkpoints.sqlite` 中的 LangGraph 状态。运行中断、等待审核或进程异常后，可以通过 `python main.py --resume` 选择普通可恢复任务，也可以用 run ID 或 thread ID 指定恢复。`WAITING_HUMAN` 可用 `--resume RUN` 重新进入文案或视觉终端审核。v4 的类型化合同、revision history 和失败预算随图状态 checkpoint；每个消费边界会从 canonical JSON 重建并重算哈希，而不仅信任序列化后的对象类型。素材下载、生成和渲染字节依赖 revision 目录中的事务证据与 SHA-256 绑定恢复。
 
 新 run 只创建 `llm_scene_v4` production 身份。设置环境变量
 `XHS_AGENT_DISABLE_NEW_RUNS=1` 可执行紧急停止；主程序会在生成 thread ID 或写入
@@ -104,7 +106,7 @@ python main.py --new --domain beauty --subdomain skincare --focus_keyword "夏�
 ### v4 视觉链
 
 ```text
-assembler -> content_atomizer -> content_lock_builder
+assembler -> copy_review -> content_atomizer -> content_lock_builder
 -> semantic_modeling(Q0) -> visual_authoring(Q1) -> asset_resolver
 -> composition_planning -> layout_compiler -> design_plan_qa(Q2)
 -> generic_scene_renderer -> render_qa(Q3) -> visual_critic(Q4)
@@ -112,7 +114,7 @@ assembler -> content_atomizer -> content_lock_builder
 -> content_writer(production) | shadow_artifact_writer(shadow)
 ```
 
-- **Q0–Q3 是硬门**，全部从当前合同与字节重新计算；类型化修订边界（Task 14）拥有全部修复重入：同一 fingerprint 第三次出现（非 LAYOUT 层第二次）抛 `VisualExecutionInterrupted` 候选耗尽，预算持久在 checkpoint 状态里，v4 恢复**不重置**失败预算。
+- **Q0–Q3 是硬门**，全部从当前合同与字节重新计算；类型化修订边界（Task 14）拥有全部修复重入：所有层同一 fingerprint 最多进行两轮修复，第三次出现即耗尽；LAYOUT 依次使用 REFLOW 和预批准的 CHANGE_GRAMMAR。Q0–Q3 修复耗尽时中断，Q4 自动修复耗尽后进入人工审核；高级 CLI 的既有候选修订在预算耗尽时中断；终端视觉 NO 开启新的人工候选及其独立预算。预算持久在 checkpoint 状态里，v4 恢复**不重置**失败预算。
 - **八个 Composition Grammar**（`editorial_hero`、`comparison_grid`、`step_flow`、`diagnostic_matrix`、`checklist`、`evidence_card`、`image_annotation`、`summary_closing`）各有独立确定性 solver，全部通过真实 Chromium 渲染与独立 Q3。
 - **Review Workspace**（`review_workspace_builder`）在 Human Review 中断之前构建：`build_review_workspace` 把整套 Q0–Q4 证据、页面 contact sheet 和素材证据写进 revision 目录的 `review/`，外部授权引用 `ReviewWorkspaceReferenceV4` 持久在 state——review 文件系统永远不能自我授权。
 - **Human Review 五种动作**（APPROVE/AESTHETIC_OVERRIDE/REQUEST_REVISION/REJECT_OR_REPLACE_ASSET/VISIBLE_COPY_EDIT）都从不可信 intent 派生、追加 append-only 决定记录，并在路由前经 `verify_human_review_decision` 重开决定记录、workspace、Q0–Q3 与全部页面/contact/素材字节。
@@ -120,7 +122,9 @@ assembler -> content_atomizer -> content_lock_builder
 
 ### v4 人工审核 CLI
 
-v4 的 Human Review 中断后，主程序把 run 标记为 `WAITING_HUMAN` 并提示使用本地 review CLI（graph-free，只读 checkpoint）：
+文案及视觉审核都在终端显示经验证的预览 URI，接受 YES 或 NO；NO 必须提供反馈，取消后可用 `--resume RUN` 继续。文案 NO 回 R2 并重新审核；视觉 NO 开启新的人工修订轮次。视觉 Q4 失败时会列出问题并明确提示 YES 接受问题。非交互模式保留等待状态。
+
+视觉审核也可选用本地 review CLI（graph-free，只读 checkpoint）：
 
 ```bash
 python main.py --review-materialize <run>  # 从 checkpoint 物化/验证 workspace
@@ -130,8 +134,7 @@ python main.py --review-verify <run> --review-reference reference.json  # 重开
 python main.py --resume <run> --review-reference reference.json  # 通过既有决定恢复图
 ```
 
-`WAITING_HUMAN` v4 resume 必须显式携带同一个外部 reference 文件；主程序在恢复前
-拒绝缺少 reference 的选择。`review/decision.json` 只是可变 UI intake，不是授权根；提交边界先以 no-replace 方式封存 revision root 下的 `human-review-intent.json`，再追加唯一的 `human-review-decision.json`。恢复时 Human Review 会重开决定、封存 intent 和 action-specific payload/hash（包括 asset rejection 与 visible-copy 结果），然后生成普通 route/state patch，不会第二次追加决定。无人工等待的 v4 中断仍可按普通
+使用此高级路径恢复已提交决定时需要同一个外部 reference 文件。`review/decision.json` 只是可变 UI intake，不是授权根；提交边界先以 no-replace 方式封存 revision root 下的 `human-review-intent.json`，再追加唯一的 `human-review-decision.json`。恢复时 Human Review 会重开决定、封存 intent 和 action-specific payload/hash（包括 asset rejection 与 visible-copy 结果），然后生成普通 route/state patch，不会第二次追加决定。无人工等待的 v4 中断仍可按普通
 `--resume`/`--thread-id` 恢复。
 
 shadow 评估只能由受控离线工具创建；正常生产 CLI 不提供 `--campaign` 或跨版本派生参数。
@@ -142,3 +145,7 @@ shadow 评估只能由受控离线工具创建；正常生产 CLI 不提供 `--c
 - **回滚**：先设置 `XHS_AGENT_DISABLE_NEW_RUNS=1`，保留并继续处理已有 v4 checkpoint；再部署上一个已验证的 v4 release（或恢复本次 v4 release 的默认选择器）。回滚只影响未来新 run，已有 v4 checkpoint 继续用 v4 图恢复。回滚**绝不切换到 `llm_scene_v3`**，不删除或迁移状态；恢复新 run 前须在临时 registry/checkpoint 上完成 `--new` 被拒绝、`--runs` 可用和 v4 resume 可用的离线演练。
 
 v3 graph/nodes/contracts 的物理删除、旧 checkpoint 迁移边界的清理和 v3-only tests 的退休不属于本次 cutover；这些是独立的后续计划。
+
+### 恢复与重入保证
+
+视觉有效修订推进独立工作 revision，失败指纹预算随 checkpoint 保留；同一指纹允许两轮修复，Q4 耗尽后带注意事项进入审核。记忆与发布重入验证已存在的记录和字节，匹配时复用，冲突时停止，不覆盖证据。已验证的批准恢复无需模型密钥；需要模型调用的修订仍需对应密钥。

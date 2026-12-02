@@ -103,7 +103,6 @@ def test_historical_run_is_rejected_before_any_graph_factory_access(registry):
     )
     calls: list[str] = []
     factories = {
-        "llm_scene_v3": lambda: calls.append("build-v3") or OrderedGraph("v3", calls),
         "llm_scene_v4": lambda: calls.append("build-v4") or OrderedGraph("v4", calls),
     }
 
@@ -150,7 +149,7 @@ def test_main_builds_persisted_graph_before_first_checkpoint_read(monkeypatch, t
     class FakeGraph:
         def get_state(self, _config):
             calls.append("get-state-v4")
-            return SimpleNamespace(values={}, next=())
+            return SimpleNamespace(values={"content_provider": "glm", "review_provider": "deepseek"}, next=("next-node",))
 
     class MemoryManager:
         def __init__(self, *_args, **_kwargs):
@@ -173,6 +172,7 @@ def test_main_builds_persisted_graph_before_first_checkpoint_read(monkeypatch, t
         lambda: calls.append("build-v4") or FakeGraph(),
     )
     monkeypatch.setattr(main_module, "XHSMemoryManager", MemoryManager)
+    monkeypatch.setattr(main_module, "validate_provider_credentials", lambda *_args: None)
     monkeypatch.setattr(main_module, "stream_graph_until_stop", lambda *_args, **_kwargs: False)
     monkeypatch.setattr("sys.argv", ["main.py", "--thread-id", run.thread_id])
 

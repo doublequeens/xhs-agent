@@ -1,6 +1,7 @@
 from src.domain import build_content_policy, get_domain_profile
 from src.domain.router import resolve_domain
 from src.schemas import AgentState
+from src.tools.typesafe_client import maybe_typesafe_client
 
 
 def domain_router_node(state: AgentState) -> dict:
@@ -24,6 +25,7 @@ def domain_router_node(state: AgentState) -> dict:
         state.get("focus_keyword") or "",
         subdomain,
         interactive=state.get("interactive", True),
+        typesafe_client=maybe_typesafe_client(),
     )
     if creator_profile is not None:
         creator_profile.assert_domain_scope(context.domain, context.subdomain)

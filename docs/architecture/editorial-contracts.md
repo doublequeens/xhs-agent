@@ -31,14 +31,14 @@
 
 ## Human Review 决定边界
 
-Human Review 在 Q0–Q3 硬门和 Q4 审美复核之后进行。决定路由是闭集：
+assembler 后的文案审核绑定标题、封面、正文、话题和预览字节；拒绝后经 R2 和 assembler 重新审核。视觉 Human Review 在 Q0–Q3 硬门和 Q4 审美复核之后进行。决定路由是闭集：
 
 | Action | Required intent fields | Route | Invalidation |
 | --- | --- | --- | --- |
 | `APPROVE` | 无 | `final_policy_guard` | 无 |
 | `AESTHETIC_OVERRIDE` | `rationale`，且 Q4 必须未通过 | `final_policy_guard` | 只记录显式审美覆盖，不覆盖硬门 |
-| `REQUEST_REVISION` | `feedback` | `revision` | 清除当前 Q4/review/final 终态，由 typed failure 决定重入层 |
-| `REJECT_OR_REPLACE_ASSET` | `asset_ids` + `rationale` | `asset_resolver` | 清除素材、layout、render、Q2–Q4、review 和 Final Guard 下游状态 |
+| `REQUEST_REVISION` | `feedback` | `revision` | 保留已验证 Q0–Q4 以派生 typed revision，先清除 review/final 槽位；revision 再失效依赖工件并决定重入层 |
+| `REJECT_OR_REPLACE_ASSET` | `asset_ids` + `rationale` | `asset_resolver` | 保留签名路由 `asset_resolver`；graph bridge 重新验证决定并派生新的 ASSET revision，再由 revision 失效依赖工件并进入 resolver |
 | `VISIBLE_COPY_EDIT` | `visible_copy_payload` | `r2_compliance` | 用公共 invalidation seam 清除 atoms 和所有 v4 视觉/review/final 契约，将合并后完整 package 作为 R2 输入 |
 
 `review/decision.json` 只是可变 UI intake，不是授权根。提交边界会先重验 workspace 和 Q0–Q3 源，再以 no-replace 方式把 canonical intent 封存到 revision root 下的 `human-review-intent.json`，最后追加唯一的 `human-review-decision.json`。相同 intent 可在封存后的崩溃窗口安全重试；不同或并发的终局 intent 在改变已有决定前 fail-closed。
@@ -48,7 +48,7 @@ Human Review 在 Q0–Q3 硬门和 Q4 审美复核之后进行。决定路由是
 ## 修订、Final Guard 和中断
 
 - Q0–Q3 失败必须进入统一 `revision` 节点或中断，不允许构造默认页面、放宽阈值或回退旧 renderer。
-- `NormalizedFailureV4` / `RevisionRequestV4` / `RevisionEventV4` 持久 fingerprint、重入层、允许操作和 append-only lineage。非 LAYOUT 层的相同 fingerprint 第二次即耗尽候选；LAYOUT 只允许使用 Page Brief 预批准的备选 grammar 再修复一次，第三次相同 fingerprint 耗尽候选。耗尽时抛 `VisualExecutionInterrupted`，预算随 checkpoint 持久，v4 resume 不重置。
+- `NormalizedFailureV4` / `RevisionRequestV4` / `RevisionEventV4` 持久 fingerprint、重入层、允许操作和 append-only lineage。所有层同一 fingerprint 最多两轮修复，第三次出现即耗尽；LAYOUT 第一轮 REFLOW，第二轮使用 Page Brief 预批准的备选 grammar。Q0–Q3 修复耗尽时中断，Q4 自动修复耗尽后进入人工审核；高级 CLI 既有候选修订在预算耗尽时抛 `VisualExecutionInterrupted`；终端视觉 NO 开启新的人工候选和独立预算。预算随 checkpoint 持久，v4 resume 不重置。
 - Q4 只是审美复核。审美失败可按 typed revision 修复；预算耗尽后带 `visual_needs_attention` 进入 Human Review。
 - Final Guard 可接受显式 `AESTHETIC_OVERRIDE`，但必须拒绝任何未通过的 Q0–Q3、素材安全、内容哈希、审核字节或合规检查。
 

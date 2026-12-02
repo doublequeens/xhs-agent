@@ -60,8 +60,11 @@ def _narrative_plan():
 
 
 def _load_main(monkeypatch):
+    from src.models import validate_provider
+
     models = ModuleType("src.models")
     models.set_default_provider = lambda _provider: None
+    models.validate_provider = validate_provider
     composer = ModuleType("src.prompts.composer")
     composer.compose_prompt = lambda *args, **kwargs: ""
     graph = ModuleType("src.graph")

@@ -319,3 +319,114 @@ def test_required_failure_preserves_primary_error_when_journal_write_fails(
     assert exc_info.value.stage == "asset_resolver"
     assert exc_info.value.errors == ("offline",)
     assert isinstance(exc_info.value.__cause__, OSError)
+
+@pytest.mark.parametrize(("orientation", "width", "height", "ratio"), [
+    ("portrait", 300, 300, (3, 4)),
+    ("landscape", 301, 499, (4, 3)),
+    ("any", 301, 499, (3, 4)),
+    ("square", 301, 499, (1, 1)),
+])
+def test_generation_request_respects_orientation_and_minima(tmp_path, orientation, width, height, ratio):
+    class NativeProvider(FakeGenerationProvider):
+        def generate(self, request, transaction_dir):
+            ratio_width, ratio_height = map(int, request.aspect_ratio.split(":"))
+            scale = max((request.width + ratio_width - 1) // ratio_width,
+                        (request.height + ratio_height - 1) // ratio_height)
+            self.raw = image_bytes(ratio_width * scale, ratio_height * scale)
+            return super().generate(request, transaction_dir)
+
+    provider = NativeProvider()
+    directive = make_asset_directive(preferred_source="generate", fallback_source="none", orientation=orientation, min_width=width, min_height=height)
+    resolve(tmp_path, directive, generation_provider=provider)
+    request = provider.requests[0]
+    assert (request.width, request.height) == (width, height)
+    assert request.aspect_ratio == f"{ratio[0]}:{ratio[1]}"
+
+@pytest.mark.parametrize(("orientation", "width", "height", "expected_ratio", "expected_size", "pixels"), [
+    ("portrait", 1080, 1440, "3:4", "2K", (1792, 2400)),
+    ("portrait", 300, 300, "3:4", "1K", (896, 1200)),
+    ("landscape", 301, 499, "4:3", "1K", (1200, 896)),
+])
+def test_real_resolver_factory_adapter_native_output(tmp_path, orientation, width, height, expected_ratio, expected_size, pixels):
+    from types import SimpleNamespace
+    from google.genai import types
+    from src.visual_ai.factory import get_image_generation_provider
+
+    class Models:
+        def __init__(self):
+            self.calls = []
+
+        def generate_content(self, **kwargs):
+            self.calls.append(kwargs)
+            return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(
+                parts=[types.Part.from_bytes(data=image_bytes(*pixels), mime_type="image/png")]))])
+
+    models = Models()
+    provider = get_image_generation_provider(client=SimpleNamespace(models=models))
+    directive = make_asset_directive(preferred_source="generate", fallback_source="none", orientation=orientation, min_width=width, min_height=height)
+    result = resolve(tmp_path, directive, generation_provider=provider)
+    config = models.calls[0]["config"].image_config
+    assert (config.aspect_ratio, config.image_size) == (expected_ratio, expected_size)
+    assert len(result.manifest.items) == 1
+
+@pytest.mark.parametrize("pixels", [(896, 1200), (2400, 1792)])
+def test_real_resolver_rejects_undersized_or_wrong_orientation_sdk_output(tmp_path, pixels):
+    from types import SimpleNamespace
+    from google.genai import types
+    from src.visual_ai.factory import get_image_generation_provider
+
+    class Models:
+        def generate_content(self, **kwargs):
+            return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(
+                parts=[types.Part.from_bytes(data=image_bytes(*pixels), mime_type="image/png")]))])
+
+    provider = get_image_generation_provider(client=SimpleNamespace(models=Models()))
+    directive = make_asset_directive(preferred_source="generate", fallback_source="none", min_width=1080, min_height=1440)
+    with pytest.raises(VisualProductionInterrupted):
+        resolve(tmp_path, directive, generation_provider=provider)
+
+@pytest.mark.parametrize(("orientation", "width", "height", "size"), [
+    ("portrait", 1792, 2400, "2K"), ("portrait", 3584, 4800, "4K"),
+    ("landscape", 2400, 1792, "2K"), ("landscape", 4800, 3584, "4K"),
+    ("portrait", 400, 400, "1K"),
+])
+def test_native_size_boundaries_through_resolver_and_factory(tmp_path, orientation, width, height, size):
+    from types import SimpleNamespace
+    from google.genai import types
+    from src.visual_ai.factory import get_image_generation_provider
+
+    class Models:
+        def __init__(self):
+            self.calls = []
+        def generate_content(self, **kwargs):
+            self.calls.append(kwargs)
+            pixels = {"1K": (896, 1200), "2K": (1792, 2400), "4K": (3584, 4800)}[size]
+            if orientation == "landscape":
+                pixels = pixels[::-1]
+            return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(
+                parts=[types.Part.from_bytes(data=image_bytes(*pixels), mime_type="image/png")]))])
+
+    models = Models()
+    provider = get_image_generation_provider(client=SimpleNamespace(models=models))
+    directive = make_asset_directive(preferred_source="generate", fallback_source="none", orientation=orientation, min_width=width, min_height=height)
+    result = resolve(tmp_path, directive, generation_provider=provider)
+    config = models.calls[0]["config"].image_config
+    assert config.image_size == size
+    assert config.aspect_ratio == ("3:4" if orientation == "portrait" else "4:3")
+    assert len(result.manifest.items) == 1
+
+
+def test_infeasible_native_size_rejected_before_sdk_call(tmp_path):
+    from types import SimpleNamespace
+    from src.visual_ai.factory import get_image_generation_provider
+    class Models:
+        calls = 0
+        def generate_content(self, **kwargs):
+            self.calls += 1
+            raise AssertionError("SDK should not be called")
+    models = Models()
+    provider = get_image_generation_provider(client=SimpleNamespace(models=models))
+    directive = make_asset_directive(preferred_source="generate", fallback_source="none", min_width=3585, min_height=4800)
+    with pytest.raises(VisualProductionInterrupted):
+        resolve(tmp_path, directive, generation_provider=provider)
+    assert models.calls == 0

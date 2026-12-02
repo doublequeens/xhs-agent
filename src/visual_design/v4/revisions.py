@@ -16,7 +16,7 @@ from src.schemas.v4.revision import (
 )
 
 _SEMANTIC_CODES = frozenset({"VISIBLE_TEXT_MUTATED", "UNKNOWN_ATOM", "UNKNOWN_SOURCE_ATOM", "INVALID_BOUNDS", "COVERAGE_MISSING", "COVERAGE_GAP", "COVERAGE_OVERLAP", "COVERAGE_DUPLICATE", "SEQUENCE_INVALID", "PARENT_INVALID", "PARENT_CYCLE", "GROUP_INVALID", "GROUP_ORDER_INVALID", "SOURCE_ROLE_MISMATCH", "STEP_RELATION_LOST", "CHECKLIST_RELATION_LOST", "COMPARISON_RELATION_LOST", "TABLE_RELATION_LOST", "FORBIDDEN_VISIBLE_COPY", "Q0_FAILED", "HASH_BINDING_MISMATCH"})
-_AUTHORING_CODES = frozenset({"SCHEMA_INVALID", "FRAGMENT_OWNERSHIP_MISSING", "FRAGMENT_OWNERSHIP_UNKNOWN", "FRAGMENT_OWNERSHIP_DUPLICATED", "PAGE_COUNT_INVALID", "PAGE_COUNT_MISMATCH", "PAGE_SEQUENCE_INVALID", "PAGE_ID_INVALID", "NARRATIVE_ROLE_EMPTY", "NARRATIVE_ROLE_REPEATED", "BEAT_OWNERSHIP_MISSING", "BEAT_OWNERSHIP_UNKNOWN", "BEAT_OWNERSHIP_DUPLICATED", "BEAT_FRAGMENT_MISSING", "BEAT_FRAGMENT_UNKNOWN", "BEAT_GROUP_UNKNOWN", "BEAT_FRAGMENT_BINDING_MISMATCH", "BEAT_TASK_KIND_MISMATCH", "PAGE_BRIEF_DUTY_EMPTY", "PAGE_BRIEF_DUPLICATE_SIGNATURE", "DENSITY_CURVE_MISMATCH", "DENSITY_CURVE_UNBALANCED", "VISUAL_PRIORITY_UNKNOWN", "NOTES_CANNOT_BE_PRIMARY", "Q1_FAILED", "REGIONAL_INFORMATION_DENSITY", "LARGEST_TEXT_BLOCK_RATIO", "RENDER_PAGE_ORDER"})
+_AUTHORING_CODES = frozenset({"SCHEMA_INVALID", "FRAGMENT_OWNERSHIP_MISSING", "FRAGMENT_OWNERSHIP_UNKNOWN", "FRAGMENT_OWNERSHIP_DUPLICATED", "PAGE_COUNT_INVALID", "PAGE_COUNT_MISMATCH", "PAGE_SEQUENCE_INVALID", "PAGE_ID_INVALID", "NARRATIVE_ROLE_EMPTY", "NARRATIVE_ROLE_REPEATED", "BEAT_OWNERSHIP_MISSING", "BEAT_OWNERSHIP_UNKNOWN", "BEAT_OWNERSHIP_DUPLICATED", "BEAT_FRAGMENT_MISSING", "BEAT_FRAGMENT_UNKNOWN", "BEAT_GROUP_UNKNOWN", "BEAT_FRAGMENT_BINDING_MISMATCH", "BEAT_TASK_KIND_MISMATCH", "PAGE_BRIEF_DUTY_EMPTY", "PAGE_BRIEF_DUPLICATE_SIGNATURE", "DENSITY_CURVE_MISMATCH", "DENSITY_CURVE_UNBALANCED", "FAMILY_DENSITY_OUT_OF_ENVELOPE", "VISUAL_PRIORITY_UNKNOWN", "NOTES_CANNOT_BE_PRIMARY", "Q1_FAILED", "REGIONAL_INFORMATION_DENSITY", "LARGEST_TEXT_BLOCK_RATIO", "PAGE_CONTENT_OVERSIZED", "RENDER_PAGE_ORDER"})
 _ASSET_CODES = frozenset({"ASSET_DIRECTIVE_OWNERSHIP_MISSING", "ASSET_DIRECTIVE_OWNERSHIP_UNKNOWN", "ASSET_DIRECTIVE_OWNERSHIP_DUPLICATED", "ASSET_DIRECTIVE_PAGE_MISMATCH", "ASSET_DIRECTIVE_MISMATCH", "ASSET_DIRECTIVE_FRAGMENT_MISSING", "ASSET_DIRECTIVE_FRAGMENT_UNKNOWN", "ASSET_DIRECTIVE_FRAGMENT_CROSS_PAGE", "RENDER_ASSET", "RENDER_CROP", "RENDER_PATH", "HUMAN_REVIEW_ASSET_REJECTED"})
 _COMPOSITION_CODES = frozenset({"FAMILY_MISMATCH", "COMPOSITION_REPEATED", "IMAGE_TEXT_AREA_RATIO"})
 _LAYOUT_CODES = frozenset({"SAFE_MARGIN_NONCOMPLIANT", "UNINTENDED_OVERLAP", "MINIMUM_FONT_SIZE", "LOW_CONTRAST", "WHITESPACE_RATIO", "ALIGNMENT_AXIS_DEVIATION", "PAIRED_COLUMN_BALANCE", "SPACING_CONSISTENCY", "HEADING_BODY_HIERARCHY_RATIO", "VISUAL_CENTER_OFFSET", "EMPHASIS_COUNT", "LINE_LENGTH", "ORPHAN_LINE", "ORPHAN_HEADING", "RENDER_BOX_DRIFT", "RENDER_OVERFLOW"})
@@ -83,6 +83,14 @@ def _history_operation(layer: str, prior: int) -> tuple[tuple[str, ...], tuple[s
         return _first_operation(layer)
     if layer == "LAYOUT" and prior == 1:
         return ("CHANGE_GRAMMAR",), ("REFLOW",)
+    if prior == 1:
+        # Budget contract (2026-09-22, user-approved): every layer gets two
+        # repair rounds per fingerprint; the third occurrence interrupts
+        # (graph_v4 docstring wording). A second round repeats the layer's
+        # ladder operation deliberately — live authoring outputs need >=3
+        # distinct repair rounds and the one-round budget killed healthy
+        # candidates (runs 2026-09-22T1409/T1513).
+        return _first_operation(layer)
     raise ValueError("revision history repeats an exhausted fingerprint")
 
 
@@ -130,9 +138,10 @@ def _approved_alternatives(failures: tuple[NormalizedFailureV4, ...], page_brief
     return tuple(alternatives[page_id] for page_id in sorted(alternatives)), page_brief_set.canonical_sha256, carousel_design_plan.canonical_sha256
 
 
-def _invalidation(layer: str, codes: tuple[str, ...], pages: tuple[str, ...]) -> RevisionInvalidationV4:
+def _invalidation(layer: str, codes: tuple[str, ...], pages: tuple[str, ...], operation: str) -> RevisionInvalidationV4:
     whole = any(code in _WHOLE_SET_CODES for code in codes)
-    return RevisionInvalidationV4.create(invalidate_whole_set=whole, rebuild_page_ids=() if whole else pages, downstream_contracts=_INVALIDATION[layer])
+    effective_layer = "AUTHORING" if operation in {"REFLOW", "REVIEW_AESTHETIC"} else ("ASSET" if operation in {"CHANGE_GRAMMAR", "RERENDER"} else layer)
+    return RevisionInvalidationV4.create(invalidate_whole_set=whole, rebuild_page_ids=() if whole else pages, downstream_contracts=_INVALIDATION[effective_layer])
 
 
 def route_revision(failure: NormalizedFailureV4 | Sequence[NormalizedFailureV4], history: Sequence[RevisionEventV4], *, candidate_id: str, prior_revision_id: str | None, page_brief_set: PageBriefSetV4 | None = None, carousel_design_plan: CarouselDesignPlanV4 | None = None) -> RevisionRequestV4:
@@ -147,8 +156,11 @@ def route_revision(failure: NormalizedFailureV4 | Sequence[NormalizedFailureV4],
     layer = next(iter(layers))
     counts = {item.fingerprint.canonical_sha256: sum(item.fingerprint.canonical_sha256 in event.failure_fingerprints for event in checked_history) for item in failures}
     exhausted = tuple(sorted(key for key, count in counts.items() if count >= 2))
-    if exhausted or (layer != "LAYOUT" and max(counts.values()) >= 1):
-        raise VisualExecutionInterrupted(failure_node=failures[0].fingerprint.node, candidate_id=candidate_id, revision_id=expected_prior, repeated_fingerprints=exhausted or tuple(sorted(counts)), consumed_budget=max(counts.values()) + 1, recovery_action="START_NEW_CANDIDATE")
+    # Budget contract (2026-09-22, user-approved): the THIRD occurrence of
+    # one fingerprint interrupts (>=2 priors plus this one); every layer
+    # gets two repair rounds per fingerprint in between.
+    if exhausted:
+        raise VisualExecutionInterrupted(failure_node=failures[0].fingerprint.node, candidate_id=candidate_id, revision_id=expected_prior, repeated_fingerprints=exhausted, consumed_budget=max(counts.values()) + 1, recovery_action="START_NEW_CANDIDATE")
     prior = max(counts.values())
     permitted, forbidden = _history_operation(layer, prior)
     alternatives: tuple[ApprovedGrammarAlternativeV4, ...] = ()
@@ -159,7 +171,7 @@ def route_revision(failure: NormalizedFailureV4 | Sequence[NormalizedFailureV4],
         if not alternatives:
             raise VisualExecutionInterrupted(failure_node=failures[0].fingerprint.node, candidate_id=candidate_id, revision_id=expected_prior, repeated_fingerprints=tuple(sorted(counts)), consumed_budget=prior + 1, recovery_action="START_NEW_CANDIDATE")
     pages = tuple(sorted({item.page_id for item in failures}))
-    payload = {"target_layer": layer, "affected_pages": pages, "failure_codes": tuple(sorted({item.failure_code for item in failures})), "failure_fingerprints": tuple(item.fingerprint.canonical_sha256 for item in failures), "sanitized_evidence": tuple(item.sanitized_evidence for item in failures), "permitted_operations": permitted, "forbidden_operations": forbidden, "prior_revision_id": expected_prior, "page_brief_set_sha256": brief_hash, "carousel_design_plan_sha256": plan_hash, "approved_grammar_alternatives": alternatives, "invalidation": _invalidation(layer, tuple(item.failure_code for item in failures), pages)}
+    payload = {"target_layer": layer, "affected_pages": pages, "failure_codes": tuple(sorted({item.failure_code for item in failures})), "failure_fingerprints": tuple(item.fingerprint.canonical_sha256 for item in failures), "sanitized_evidence": tuple(item.sanitized_evidence for item in failures), "permitted_operations": permitted, "forbidden_operations": forbidden, "prior_revision_id": expected_prior, "page_brief_set_sha256": brief_hash, "carousel_design_plan_sha256": plan_hash, "approved_grammar_alternatives": alternatives, "invalidation": _invalidation(layer, tuple(item.failure_code for item in failures), pages, permitted[0])}
     return RevisionRequestV4(**payload, canonical_sha256=canonical_sha256_v4(payload))
 
 
@@ -179,7 +191,7 @@ def append_revision_event(request: RevisionRequestV4, failure: NormalizedFailure
         or request.affected_pages != pages
         or request.failure_codes != codes
         or request.sanitized_evidence != tuple(item.sanitized_evidence for item in failures)
-        or request.invalidation != _invalidation(request.target_layer, tuple(item.failure_code for item in failures), pages)
+        or request.invalidation != _invalidation(request.target_layer, tuple(item.failure_code for item in failures), pages, request.permitted_operations[0])
     ):
         raise ValueError("revision request does not exactly bind normalized failures")
     alternatives: tuple[ApprovedGrammarAlternativeV4, ...] = ()

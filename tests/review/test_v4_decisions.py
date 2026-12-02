@@ -276,15 +276,19 @@ def test_request_revision_uses_typed_aesthetic_history_and_preserves_content(tmp
         page_brief_set=inputs.page_brief_set,
         carousel_design_plan=inputs.carousel_design_plan,
     )
+    second_request = route_revision(
+        result.normalized_failures, (event,),
+        candidate_id=inputs.artifact_paths.identity.candidate_id,
+        prior_revision_id="revision-2", page_brief_set=inputs.page_brief_set,
+        carousel_design_plan=inputs.carousel_design_plan,
+    )
+    second_event = append_revision_event(second_request, result.normalized_failures,
+        candidate_id=inputs.artifact_paths.identity.candidate_id, revision_id="revision-3",
+        page_brief_set=inputs.page_brief_set, carousel_design_plan=inputs.carousel_design_plan)
     with pytest.raises(VisualExecutionInterrupted):
-        route_revision(
-            result.normalized_failures,
-            (event,),
-            candidate_id=inputs.artifact_paths.identity.candidate_id,
-            prior_revision_id="revision-2",
-            page_brief_set=inputs.page_brief_set,
-            carousel_design_plan=inputs.carousel_design_plan,
-        )
+        route_revision(result.normalized_failures, (event, second_event),
+            candidate_id=inputs.artifact_paths.identity.candidate_id, prior_revision_id="revision-3",
+            page_brief_set=inputs.page_brief_set, carousel_design_plan=inputs.carousel_design_plan)
 
 
 def test_asset_rejection_binds_rendered_bytes_and_invalidates_only_downstream(tmp_path):
@@ -307,14 +311,11 @@ def test_asset_rejection_binds_rendered_bytes_and_invalidates_only_downstream(tm
     assert result.decision.asset_decisions[0].decision == "rejected"
     assert result.decision.asset_decisions[0].asset_sha256 == inputs.asset_manifest.items[0].sha256
     assert inputs.asset_manifest.items[0].human_decision == "pending"
-    assert result.state_patch["asset_manifest"] is None
-    assert result.state_patch["asset_resolution_result"] is None
-    assert result.state_patch["carousel_design_plan"] is None
-    assert result.state_patch["layout_programs"] is None
-    assert result.state_patch["composition_plan"] is None
-    assert result.state_patch["design_metrics_qa_result"] is None
-    assert result.state_patch["render_manifest"] is None
-    assert result.state_patch["visual_critique"] is None
+    # The signed route is retained until the graph bridge derives the fresh
+    # revision, where downstream evidence is invalidated atomically.
+    for channel in ("asset_manifest", "asset_resolution_result", "carousel_design_plan",
+                    "layout_programs", "design_metrics_qa_result", "render_manifest", "visual_critique"):
+        assert channel not in result.state_patch
     assert result.state_patch["review_workspace"] is None
     assert result.state_patch["human_review_decision"] is None
     assert "content_lock" not in result.state_patch

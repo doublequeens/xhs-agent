@@ -12,7 +12,8 @@ Content production is shared verbatim with the frozen v3 graph through
 
 Typed revision routing (Task 14) owns every repair re-entry: hard-QA and
 aesthetic failures route to ``revision``, which derives the target layer and
-re-enters the producing node.  The third occurrence of one fingerprint raises
+re-enters the producing node.  Every layer gets TWO repair rounds per
+fingerprint; the third occurrence of one fingerprint raises
 ``VisualExecutionInterrupted`` (candidate exhaustion) — budgets are durable in
 checkpointed state and are never reset on resume for v4.
 
@@ -49,6 +50,9 @@ from src.nodes.v4 import critic as v4critic
 from src.nodes.v4 import design_qa as v4design_qa
 from src.nodes.v4 import final_guard as v4final_guard
 from src.nodes.v4 import human_review as v4human_review
+from src.nodes.v4 import copy_review as v4copy_review
+from src.nodes.v4 import copy_reviser as v4copy_reviser
+from src.nodes.v4 import manual_candidate as v4manual_candidate
 from src.nodes.v4 import layout as v4layout
 from src.nodes.v4 import render as v4render
 from src.nodes.v4 import revision as v4revision
@@ -180,6 +184,15 @@ def route_after_asset_resolver_v4(state: Mapping[str, Any]) -> str:
     return route
 
 
+def route_after_composition_v4(state: Mapping[str, Any]) -> str:
+    route = state.get("route") if isinstance(state, Mapping) else None
+    if route == "revision":
+        return "revision"
+    if route == "layout_compiler":
+        return "layout_compiler"
+    raise ValueError("v4 composition route is missing or invalid")
+
+
 def route_after_design_qa_v4(state: Mapping[str, Any]) -> str:
     route = state.get("route") if isinstance(state, Mapping) else None
     if route == "render":
@@ -199,6 +212,13 @@ _REVISION_REENTRY = {
     "visual_critic": "visual_critic",
     "review_workspace_builder": "review_workspace_builder",
 }
+
+
+def _route_after_terminal_review_v4(state: Mapping[str, Any]) -> str:
+    route = v4human_review.route_after_human_review_v4(state)
+    if state.get("manual_candidate_requested_v4") is True and route == "revision":
+        return "manual_candidate"
+    return route
 
 
 def route_after_revision_v4(state: Mapping[str, Any]) -> str:
@@ -221,9 +241,11 @@ def _revision_node_with_aesthetic_exhaustion(node_fn, *, gateway):
         try:
             return node_fn(state, gateway=gateway) if gateway is not None else node_fn(state)
         except VisualExecutionInterrupted as exc:
+            if state.get("review_status") in {"revision_requested", "asset_replacement_requested"} and state.get("human_review_route_context_v4") is not None:
+                raise
             if exc.failure_node != "V4_VISUAL_CRITIC":
                 raise
-            critique = state.get("visual_critique_v4", state.get("visual_critique"))
+            critique = state.get("visual_critique_v4") or state.get("visual_critique")
             if critique is None:
                 raise
             return {
@@ -299,10 +321,13 @@ def create_graph_v4(
         raise ValueError(f"unsupported v4 graph entry point: {entry_point}")
     builder = StateGraph(AgentStateV4)
     # Shared content chain (domain routing through assembler), identical to v3.
-    add_content_chain(builder, set_entry_point=entry_point == "domain_router")
+    add_content_chain(builder, set_entry_point=entry_point == "domain_router", input_schema=AgentStateV4)
 
     # --- v4 visual production nodes ---
     builder.add_node("content_atomizer", v4content.content_atomizer_node)
+    builder.add_node("copy_review", v4copy_review.copy_review_node)
+    builder.add_node("copy_reviser", v4copy_reviser.copy_reviser_node)
+    builder.add_node("manual_candidate", v4manual_candidate.manual_candidate_node)
     builder.add_node("content_lock_builder", v4content.content_lock_builder_node)
     builder.add_node(
         "semantic_modeling",
@@ -352,7 +377,15 @@ def create_graph_v4(
         builder.set_entry_point("content_atomizer")
 
     # --- v4 visual production chain ---
-    builder.add_edge("assembler", "content_atomizer")
+    builder.add_conditional_edges(
+        "assembler", lambda state: "content_atomizer" if state.get("run_mode") == "shadow" else "copy_review",
+        {"copy_review": "copy_review", "content_atomizer": "content_atomizer"},
+    )
+    builder.add_conditional_edges(
+        "copy_review", lambda state: state["copy_review_route_v4"],
+        {"content_atomizer": "content_atomizer", "copy_reviser": "copy_reviser"},
+    )
+    builder.add_edge("copy_reviser", "r2_compliance")
     builder.add_edge("content_atomizer", "content_lock_builder")
     builder.add_edge("content_lock_builder", "semantic_modeling")
     builder.add_conditional_edges(
@@ -373,7 +406,11 @@ def create_graph_v4(
             "visual_authoring": "visual_authoring",
         },
     )
-    builder.add_edge("composition_planning", "layout_compiler")
+    builder.add_conditional_edges(
+        "composition_planning",
+        route_after_composition_v4,
+        {"layout_compiler": "layout_compiler", "revision": "revision"},
+    )
     builder.add_edge("layout_compiler", "design_plan_qa")
     builder.add_conditional_edges(
         "design_plan_qa",
@@ -397,14 +434,16 @@ def create_graph_v4(
     builder.add_edge("review_workspace_builder", "human_review")
     builder.add_conditional_edges(
         "human_review",
-        v4human_review.route_after_human_review_v4,
+        _route_after_terminal_review_v4,
         {
+            "manual_candidate": "manual_candidate",
             "final_policy_guard": "final_policy_guard",
             "revision": "revision",
-            "asset_resolver": "asset_resolver",
+            "asset_resolver": "revision",
             "r2_compliance": "r2_compliance",
         },
     )
+    builder.add_edge("manual_candidate", "visual_authoring")
     builder.add_conditional_edges(
         "revision",
         route_after_revision_v4,

@@ -127,3 +127,39 @@ def test_verify_seam_rejects_a_revision_decision(tmp_path):
 
     with pytest.raises(HumanReviewDecisionError):
         verify_v4_final_policy(state)
+
+
+def test_final_guard_requires_copy_approval_when_marked(tmp_path):
+    from src.nodes.v4.final_guard import final_policy_guard_v4_node
+    state, *_ = reviewed_state(tmp_path)
+    with pytest.raises(Exception, match='copy'):
+        final_policy_guard_v4_node({**state, 'copy_review_required_v4': True})
+
+
+def test_legacy_attestation_omits_absent_copy_binding(tmp_path):
+    from src.nodes.v4.final_guard import final_policy_guard_v4_node
+    state, *_ = reviewed_state(tmp_path)
+    attestation = final_policy_guard_v4_node(state)['final_policy_attestation_v4']
+    assert 'copy_review_decision_sha256' not in attestation.model_dump(mode='json')
+    payload = attestation.model_dump(mode='json', exclude={'canonical_sha256'})
+    extended = FinalPolicyAttestationV4.create(**payload, copy_review_decision_sha256='a' * 64)
+    assert extended.copy_review_decision_sha256 == 'a' * 64
+    assert extended.canonical_sha256 != attestation.canonical_sha256
+
+
+def test_final_guard_binds_and_rechecks_copy_approval(tmp_path, monkeypatch):
+    from src.nodes.v4 import copy_review
+    from src.review.terminal import prepare_review, build_resume_response
+    from src.nodes.v4.final_guard import final_policy_guard_v4_node
+    state, *_ = reviewed_state(tmp_path)
+    state.update(candidate_id='candidate-a', revision_id='revision-1', copy_review_required_v4=True)
+    state['publish_package']['hashtags'] = list(state['publish_package']['hashtags'])
+    monkeypatch.setattr(copy_review, 'COPY_REVIEW_ROOT', tmp_path / 'copy-artifacts')
+    copy_review.materialize_copy_preview(state)
+    info = prepare_review(state, 'v4_copy_review')
+    state.update(copy_review.apply_copy_response(state, build_resume_response(state, 'v4_copy_review', 'YES', '', info['binding'])))
+    attestation = final_policy_guard_v4_node(state)['final_policy_attestation_v4']
+    assert attestation.copy_review_decision_sha256 == state['copy_review_approval_v4']['decision_sha256']
+    changed = {**state, 'publish_package': {**state['publish_package'], 'hashtags': ['#其他']}}
+    with pytest.raises(Exception, match='copy'):
+        final_policy_guard_v4_node(changed)

@@ -263,19 +263,10 @@ class RunRegistry:
         return self._list_runs(
             """
             SELECT * FROM agent_runs
-            WHERE (
-                workflow_version = ? AND status IN (?, ?, ?)
-            ) OR (
-                workflow_version = ? AND execution_state IN (?, ?, ?)
-            )
+            WHERE workflow_version = ? AND run_mode = ? AND execution_state IN (?, ?, ?)
             ORDER BY updated_at DESC, run_id DESC
             """,
-            (
-                "llm_scene_v3",
-                *RESUMABLE_STATUSES,
-                "llm_scene_v4",
-                *V4_RESUMABLE_EXECUTION_STATES,
-            ),
+            ("llm_scene_v4", "production", *V4_RESUMABLE_EXECUTION_STATES),
             limit,
         )
 

@@ -21,6 +21,13 @@ from src.schemas.v4.layout import (
 )
 from src.visual_design.style_registry import load_style_registry
 
+# Canonical density-level scale used by authoring family constraints, Q1
+# envelope validation, and composition planning. Kept in one place so the
+# three sites can never disagree on what low/medium/high mean.
+DENSITY_LEVEL_VALUES_V4: MappingProxyType = MappingProxyType(
+    {"low": 0.25, "medium": 0.5, "high": 0.75}
+)
+
 
 SEMANTIC_COLOR_POLICY_VERSION_V4 = "wcag-semantic-ink-v1"
 UNIVERSAL_ACCESSIBILITY_INK_V4 = ("#111111", "#FFFFFF")
@@ -116,9 +123,15 @@ def resolve_semantic_colors_v4(tokens: FamilyTokensV4) -> MappingProxyType[str, 
                 return candidate
         raise ValueError("no deterministic semantic foreground satisfies contrast policy")
 
+    # Run 2026-09-23T0323: display previously graded at 3.0 while Q2's
+    # canonical policy enforces a uniform 4.5 — soft_pink's #EE5C5C display
+    # ink (3.189) passed the resolver and then died as an unfixable
+    # LOW_CONTRAST (layout repairs cannot change colors). The resolver is
+    # the single color authority: grade EVERY role at the Q2 body threshold
+    # so family inks below it fall back to the accessibility ink up front.
     body = choose(4.5)
-    display = choose(3.0)
-    accent = choose(3.0)
+    display = choose(4.5)
+    accent = choose(4.5)
     return MappingProxyType(
         {
             "background": background,

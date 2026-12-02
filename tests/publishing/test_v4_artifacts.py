@@ -152,6 +152,208 @@ def test_export_never_overwrites_an_existing_package(tmp_path):
     state, *_ = reviewed_state(tmp_path / "world")
     root = tmp_path / "publish"
     first = export_v4_publish_package(state, publish_root=root)
+    assert export_v4_publish_package(state, publish_root=root).package_directory == first.package_directory
+    assert first.package_directory.is_dir()
+
+
+def test_export_retry_reuses_identical_package(tmp_path):
+    from src.publishing.v4_artifacts import export_v4_publish_package
+
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "publish"
+    first = export_v4_publish_package(state, publish_root=root)
+    before = {p.relative_to(first.package_directory): p.read_bytes() for p in first.package_directory.rglob('*') if p.is_file()}
+    second = export_v4_publish_package(state, publish_root=root)
+    assert second.package_directory == first.package_directory
+    assert before == {p.relative_to(second.package_directory): p.read_bytes() for p in second.package_directory.rglob('*') if p.is_file()}
+
+
+def test_export_retry_finds_legacy_date(tmp_path):
+    from src.publishing.v4_artifacts import export_v4_publish_package
+
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "publish"
+    first = export_v4_publish_package(state, publish_root=root)
+    legacy = first.package_directory.with_name('20000101' + first.package_directory.name[8:])
+    first.package_directory.rename(legacy)
+    assert export_v4_publish_package(state, publish_root=root).package_directory == legacy
+
+
+@pytest.mark.parametrize("target", ["content_atom_set.json", "pages", "contact-sheet.png", "publish-attestation.json"])
+def test_export_rejects_tampered_existing_package(tmp_path, target):
+    from src.publishing.v4_artifacts import export_v4_publish_package
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "publish"
+    first = export_v4_publish_package(state, publish_root=root)
+    path = first.page_paths[0] if target == "pages" else first.package_directory / target
+    path.write_bytes(path.read_bytes() + b"tamper")
     with pytest.raises(Exception):
         export_v4_publish_package(state, publish_root=root)
-    assert first.package_directory.is_dir()
+    assert path.read_bytes().endswith(b"tamper")
+
+
+@pytest.mark.parametrize("link_type", ["symlink", "hardlink"])
+def test_export_rejects_linked_existing_package_file(tmp_path, link_type):
+    import os
+    from src.publishing.v4_artifacts import export_v4_publish_package
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "publish"
+    first = export_v4_publish_package(state, publish_root=root)
+    path = first.page_paths[0]
+    other = tmp_path / "copy.png"
+    other.write_bytes(path.read_bytes())
+    path.unlink()
+    if link_type == "symlink":
+        path.symlink_to(other)
+    else:
+        os.link(other, path)
+    with pytest.raises(Exception):
+        export_v4_publish_package(state, publish_root=root)
+
+
+def test_concurrent_promotion_winner_is_verified(tmp_path, monkeypatch):
+    import errno
+    import shutil
+    import src.publishing.v4_artifacts as exporter
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "publish"
+    def winner(source, destination, source_fd, destination_fd):
+        import os
+        os.rename(source, destination, src_dir_fd=source_fd, dst_dir_fd=destination_fd)
+        raise OSError(errno.EEXIST, "winner")
+    monkeypatch.setattr(exporter, "_rename_noreplace", winner)
+    result = exporter.export_v4_publish_package(state, publish_root=root)
+    assert result.package_directory.is_dir()
+    assert not list(root.glob("*-staging"))
+
+
+def test_symlink_publish_root_refused_before_writes(tmp_path):
+    from src.publishing.v4_artifacts import export_v4_publish_package
+    state, *_ = reviewed_state(tmp_path / "world")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "publish"
+    root.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(Exception):
+        export_v4_publish_package(state, publish_root=root)
+    assert list(outside.iterdir()) == []
+
+
+def test_export_creates_nested_publish_root(tmp_path):
+    from src.publishing.v4_artifacts import export_v4_publish_package
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "fresh" / "outputs" / "publish"
+    assert export_v4_publish_package(state, publish_root=root).package_directory.parent == root
+
+
+def test_export_rejects_root_swap_before_promotion(tmp_path, monkeypatch):
+    import src.publishing.v4_artifacts as exporter
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "publish"
+    moved = tmp_path / "moved"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    fsync_tree = exporter._fsync_staged_tree_fd
+    def swap(fd):
+        fsync_tree(fd)
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(exporter, "_fsync_staged_tree_fd", swap)
+    with pytest.raises(Exception, match="publish root changed"):
+        exporter.export_v4_publish_package(state, publish_root=root)
+    assert list(outside.iterdir()) == []
+    assert not [p for p in moved.iterdir() if not p.name.startswith('.')]
+
+
+def test_retry_accepts_stale_access_time(tmp_path):
+    import os
+    from src.publishing.v4_artifacts import export_v4_publish_package
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "publish"
+    first = export_v4_publish_package(state, publish_root=root)
+    for path in first.package_directory.rglob('*'):
+        if path.is_file():
+            st = path.stat()
+            os.utime(path, ns=(1_000_000_000, st.st_mtime_ns))
+    assert export_v4_publish_package(state, publish_root=root).package_directory == first.package_directory
+
+
+def test_verification_close_failure_preserves_primary(tmp_path, monkeypatch):
+    import os
+    import src.publishing.v4_artifacts as exporter
+    state, *_ = reviewed_state(tmp_path / "world")
+    root = tmp_path / "publish"
+    first = exporter.export_v4_publish_package(state, publish_root=root)
+    target = first.package_directory / "content_atom_set.json"
+    target.write_bytes(b"tampered")
+    real_open, real_close = os.open, os.close
+    captured = set()
+    def open_file(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "content_atom_set.json":
+            captured.add(fd)
+        return fd
+    def close_file(fd):
+        real_close(fd)
+        if fd in captured:
+            captured.remove(fd)
+            raise OSError("injected close failure")
+    monkeypatch.setattr(exporter.os, "open", open_file)
+    monkeypatch.setattr(exporter.os, "close", close_file)
+    with pytest.raises(ValueError, match="bytes differ") as error:
+        exporter.export_v4_publish_package(state, publish_root=root)
+    assert any("injected close failure" in note for note in error.value.__notes__)
+
+
+def test_promotion_close_failure_preserves_primary(tmp_path, monkeypatch):
+    import os
+    import src.publishing.v4_artifacts as exporter
+    state, *_ = reviewed_state(tmp_path / "world")
+    real_open, real_close = os.open, os.close
+    captured = set()
+    def open_file(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if isinstance(path, str) and path.endswith("-staging"):
+            captured.add(fd)
+        return fd
+    def close_file(fd):
+        real_close(fd)
+        if fd in captured:
+            captured.remove(fd)
+            raise OSError("injected close failure")
+    def fail(*args):
+        raise OSError("promotion failure")
+    monkeypatch.setattr(exporter.os, "open", open_file)
+    monkeypatch.setattr(exporter.os, "close", close_file)
+    monkeypatch.setattr(exporter, "_rename_noreplace", fail)
+    with pytest.raises(OSError, match="promotion failure") as error:
+        exporter.export_v4_publish_package(state, publish_root=tmp_path / "publish")
+    assert any("injected close failure" in note for note in error.value.__notes__)
+
+
+def test_write_close_failure_preserves_primary(tmp_path, monkeypatch):
+    import os
+    import src.publishing.v4_artifacts as exporter
+    state, *_ = reviewed_state(tmp_path / "world")
+    real_open, real_close, real_write = os.open, os.close, os.write
+    captured = set()
+    def open_file(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "content_atom_set.json" and flags & os.O_WRONLY:
+            captured.add(fd)
+        return fd
+    def write_file(fd, data):
+        if fd in captured:
+            raise OSError("injected write failure")
+        return real_write(fd, data)
+    def close_file(fd):
+        real_close(fd)
+        if fd in captured:
+            captured.remove(fd)
+            raise OSError("injected close failure")
+    monkeypatch.setattr(exporter.os, "open", open_file)
+    monkeypatch.setattr(exporter.os, "write", write_file)
+    monkeypatch.setattr(exporter.os, "close", close_file)
+    with pytest.raises(OSError, match="injected write failure") as error:
+        exporter.export_v4_publish_package(state, publish_root=tmp_path / "publish")
+    assert any("injected close failure" in note for note in error.value.__notes__)

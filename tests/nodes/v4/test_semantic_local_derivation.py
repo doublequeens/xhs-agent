@@ -117,11 +117,18 @@ def test_bare_draft_passes_q0_hard_gate() -> None:
     assert result["semantic_route"] == "visual_authoring"
 
 
-def test_explicitly_miscounted_bounds_still_fail_q0() -> None:
-    """No silent clamping: explicit miscounted bounds (run 32's live samples)
-    must keep failing the hard gate exactly as before the contract change."""
+def test_explicitly_miscounted_bounds_are_repaired_deterministically() -> None:
+    """Run 2026-09-22T1409 contract update: explicit miscounted bounds used
+    to fail the hard gate, but providers demonstrably cannot count
+    characters (this module's own docstring; runs 27/30/31/32), so the
+    REBUILD_SEMANTIC re-entry repeated the identical arithmetic and the
+    candidate died. Bounds are pure arithmetic over the LOCKED atom text —
+    exact_text is always sliced locally — so clamping/gap-filling is
+    deterministic normalization in the same family as the role clamp.
+    Unknown-atom fragments remain deterministically invalid for Q0."""
 
     atoms = _atom_set_paragraphs()
+    atom_order_ids = {atom.atom_id for atom in atoms.atoms}
     miscounted = SemanticModelingDraftV4(
         fragments=(
             {
@@ -139,10 +146,15 @@ def test_explicitly_miscounted_bounds_still_fail_q0() -> None:
 
     result = semantic_modeling_node(_state(atoms), gateway=gateway)
 
-    issues = result["semantic_qa_result"].issues
-    assert result["semantic_qa_result"].passed is False
-    assert any(issue.code == "INVALID_BOUNDS" for issue in issues)
-    assert result["semantic_route"] == "semantic_modeling"
+    assert result["semantic_qa_result"].passed is True
+    assert result["semantic_route"] != "semantic_modeling"
+    fragment = result["semantic_content_model"].fragments[0]
+    assert fragment.exact_text == atoms.atoms[0].text
+    # Atoms the provider skipped entirely are covered by whole-atom fallbacks.
+    covered = {
+        fragment.source_atom_id for fragment in result["semantic_content_model"].fragments
+    }
+    assert covered == set(atom_order_ids)
 
 
 def test_explicit_split_still_honored_with_derived_sequence() -> None:

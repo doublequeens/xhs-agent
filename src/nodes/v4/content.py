@@ -182,6 +182,28 @@ def _normal_line_payload(line: _Line) -> tuple[VisibleCopyRoleV4, int] | None:
     return "paragraph", line.start
 
 
+def _sentence_slices(text: str) -> list[tuple[int, int]]:
+    """Sentence-boundary (start, end) offsets of a plain paragraph."""
+    import re as _re
+
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for match in _re.finditer(r"[^。！？.!?]*[。！？.!?]+\s*|[^。！？.!?]+$", text):
+        end = match.end()
+        piece = text[cursor:end]
+        if piece.strip():
+            spans.append((cursor, end))
+        cursor = end
+    if cursor < len(text) and text[cursor:].strip():
+        spans.append((cursor, len(text)))
+    return spans or [(0, len(text))]
+
+
+# Plain paragraphs longer than this split into sentence atoms (fits the
+# visual chain's low-density page budget of 200 visible characters).
+_PARAGRAPH_SPLIT_THRESHOLD_V4 = 160
+
+
 def _append_unit(
     *,
     units: list[VisibleCopyUnitV4],
@@ -196,6 +218,32 @@ def _append_unit(
 ) -> VisibleCopyUnitV4 | None:
     if _is_empty_visible(text):
         return None
+    # Run 2026-09-23T0454 (page-13): whole-paragraph atoms forced pagination
+    # to place huge monoliths until the revision budget died. PLAIN paragraph
+    # lines (no inline markdown — the visible text equals the verbatim
+    # slice) split deterministically at sentence boundaries into finer,
+    # source-exact atoms. Markdown-laden lines stay whole: their visible text
+    # is not a verbatim slice and cannot be safely sub-sliced.
+    if (
+        role == "paragraph"
+        and source[raw_start:raw_end] == text
+        and len(text) > _PARAGRAPH_SPLIT_THRESHOLD_V4
+    ):
+        pieces = _sentence_slices(text)
+        if len(pieces) > 1:
+            for piece_start, piece_end in pieces:
+                _append_unit(
+                    units=units,
+                    counters=counters,
+                    sequence=sequence,
+                    source=source,
+                    source_field=source_field,
+                    role=role,
+                    raw_start=raw_start + piece_start,
+                    raw_end=raw_start + piece_end,
+                    text=source[raw_start + piece_start : raw_start + piece_end],
+                )
+            return None
     counters[role] += 1
     unit_id = f"{role}-{counters[role]:03d}"
     payload = {
@@ -486,6 +534,10 @@ def _required_copy(package: Mapping[str, Any], field_name: str) -> str:
 def content_atomizer_node(state: Mapping[str, Any]) -> dict[str, Any]:
     """Produce v4 visible-copy contracts from assembler-owned package fields."""
 
+    if state.get("copy_review_required_v4"):
+        from src.nodes.v4.copy_review import verify_copy_approval
+
+        verify_copy_approval(state)
     package = state.get("publish_package") if isinstance(state, Mapping) else None
     if not isinstance(package, Mapping):
         raise ValueError("v4 content_atomizer requires publish_package")
@@ -595,17 +647,23 @@ def content_lock_builder_node(state: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _V4_VISIBLE_COPY_ARTIFACT_KEYS = (
+    "copy_review_approval_v4",
+    "copy_review_route_v4",
     "visible_copy_projection",
     "visible_copy_projection_v4",
     "content_atom_set",
     "content_atom_set_v4",
     "atom_set",
+    "content_atomization_route",
+    "content_atomization_issues",
     "content_lock",
     "content_lock_v4",
     "semantic_content_model",
     "semantic_content_model_v4",
     "semantic_model",
     "semantic_qa_result",
+    "semantic_qa",
+    "semantic_route",
     "carousel_narrative",
     "carousel_narrative_v4",
     "narrative",
@@ -613,12 +671,24 @@ _V4_VISIBLE_COPY_ARTIFACT_KEYS = (
     "page_brief_set_v4",
     "page_briefs",
     "authoring_qa_result",
+    "authoring_qa",
+    "authoring_route",
     "asset_manifest",
     "asset_manifest_v4",
     "assets",
     "asset_resolution_result",
     "asset_resolution_result_v4",
+    "asset_resolution_result_sha256_v4",
+    "asset_transaction_evidence",
+    "asset_transaction_paths",
+    "artifact_paths",
+    "artifact_paths_v4",
+    "unresolved_optional_assets",
+    "asset_resolver_route",
     "layout_programs",
+    "layout_program",
+    "family_tokens",
+    "compiled_pages",
     "composition_plan",
     "carousel_design_plan",
     "carousel_design_plan_v4",
@@ -629,12 +699,44 @@ _V4_VISIBLE_COPY_ARTIFACT_KEYS = (
     "render_manifest_v4",
     "render_qa_result",
     "render_qa_result_v4",
+    "render_route",
     "visual_critique",
     "visual_critique_v4",
+    "critic_route",
     "human_review_decision",
+    "human_review_decision_v4",
+    "human_review_decision_reference",
+    "human_review_decision_reference_v4",
+    "review_workspace",
+    "review_workspace_v4",
+    "review_workspace_reference",
+    "review_workspace_reference_v4",
+    "previous_review_workspace_v4",
+    "human_review_route_context_v4",
+    "human_review_route_evidence_v4",
+    "human_review_revision_request_v4",
+    "review_status",
+    "review_feedback",
+    "review_round",
+    "review_route",
+    "visual_aesthetic_override",
     "final_policy_attestation",
+    "final_policy_attestation_v4",
+    "final_policy_guard_passed_v4",
     "final_policy_issues",
+    "shadow_bundle_path",
+    "shadow_manifest_v4",
+    "normalized_failures_v4",
     "revision_request",
+    "revision_request_v4",
+    "revision_invalidation_v4",
+    "revision_route",
+    "revision_asset_source_v4",
+    "revision_grammar_source_v4",
+    "revision_aesthetic_feedback_v4",
+    "manual_candidate_requested_v4",
+    "route",
+    "visual_route",
     "visual_direction_plan",
 )
 

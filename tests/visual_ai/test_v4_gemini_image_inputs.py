@@ -89,3 +89,44 @@ def test_image_call_without_reference_images_keeps_prompt_only() -> None:
     assert getattr(result, "error_code", None) == "INVALID_IMAGE_OUTPUT"
     (call,) = client.calls
     assert len(call["contents"]) == 1
+
+
+def test_text_call_uses_split_authoring_model(monkeypatch):
+    """Run 2026-09-22T1637: structured text calls route to the authoring
+    model when configured; image calls keep the visual model."""
+    from src.visual_ai.protocols import ProviderConfig
+    from src.visual_ai import v4_gemini
+
+    captured = {}
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured["model"] = model
+            class FakeResponse:
+                text = '{"ok": true}'
+                usage_metadata = None
+            return FakeResponse()
+
+    class FakeClient:
+        models = FakeModels()
+
+    monkeypatch.setattr(v4_gemini, "_client", lambda config: FakeClient())
+
+    from src.visual_ai.gateway import InvocationRequest
+    request = InvocationRequest(
+        run_id="run-a", candidate_id="c1", revision_id="r1", parent_revision_id=None,
+        node="visual_authoring", page_ids=("carousel",), operation_kind="visual_authoring",
+        run_mode="production",
+        payload={"prompt": "Return exactly one JSON object: {\"ok\": true}"},
+    )
+    config = ProviderConfig(provider="gemini", model="gemini-3.1-flash-image", api_key="k",
+                            text_model="gemini-flash-latest")
+    result = v4_gemini.execute(config, request)
+    assert result["kind"] == "success"
+    assert captured["model"] == "gemini-flash-latest"
+    assert result["model"] == "gemini-flash-latest"
+
+    config_no_split = ProviderConfig(provider="gemini", model="gemini-3.1-flash-image", api_key="k")
+    result2 = v4_gemini.execute(config_no_split, request)
+    assert result2["kind"] == "success"
+    assert captured["model"] == "gemini-3.1-flash-image"

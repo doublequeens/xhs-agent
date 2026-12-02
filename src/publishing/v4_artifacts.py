@@ -11,12 +11,14 @@ decision for every rendered asset.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
-import shutil
+import stat
 import unicodedata
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -30,7 +32,10 @@ from src.schemas.v4.publishing import (
     FinalPolicyAttestationV4,
     PublishAttestationV4,
 )
-from src.visual_runtime.artifact_identity import read_verified_artifact_snapshot
+from src.visual_runtime.artifact_identity import (
+    _rename_noreplace, _remove_tree_at, _fsync_staged_tree_fd,
+    fingerprint_directory_at, read_verified_artifact_snapshot,
+)
 
 V4_PUBLISH_ROOT = Path(__file__).resolve().parents[2] / "outputs" / "publish"
 
@@ -102,16 +107,123 @@ def _package_directory(state: Mapping[str, Any], result) -> Path:
     title = _validate_title_component(
         title_source or result.decision.decision_id
     )
-    date = datetime.now().strftime("%Y%m%d")
+    date = datetime.fromisoformat(result.decision.decided_at.replace("Z", "+00:00")).strftime("%Y%m%d")
     identity = result.inputs.artifact_paths.identity
     # v4 packages are namespaced by run identity so a v3 and a v4 package of
     # the same day/domain/title can never collide or overwrite each other.
     return f"{date}-{identity.run_id}-{title}"
 
 
+def _json_bytes(payload: Any) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def _write_json(path: Path, payload: Any) -> None:
-    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(_json_bytes(payload))
+
+
+@contextmanager
+def _closing_fd(fd: int):
+    primary = None
+    try:
+        yield fd
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        try:
+            os.close(fd)
+        except OSError as error:
+            if primary is None:
+                raise
+            primary.add_note(f"descriptor close failed: {error}")
+
+
+def _stable_file_stat(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@contextmanager
+def _root_lease(root: Path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    paths = [Path("/")]
+    fds = [os.open("/", flags)]
+    identities = [(os.fstat(fds[0]).st_dev, os.fstat(fds[0]).st_ino)]
+    primary = None
+    try:
+        components = root.absolute().parts[1:]
+        for component in components:
+            try:
+                os.mkdir(component, dir_fd=fds[-1])
+            except FileExistsError:
+                pass
+            fd = os.open(component, flags, dir_fd=fds[-1])
+            fds.append(fd)
+            paths.append(paths[-1] / component)
+            info = os.fstat(fd)
+            identities.append((info.st_dev, info.st_ino))
+        def assert_intact():
+            for path, fd, identity in zip(paths, fds, identities):
+                info = path.lstat()
+                pinned = os.fstat(fd)
+                if stat.S_ISLNK(info.st_mode) or (info.st_dev, info.st_ino) != identity or (pinned.st_dev, pinned.st_ino) != identity:
+                    raise ValueError("publish root changed during export")
+        assert_intact()
+        yield fds[-1], assert_intact
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        close_errors = []
+        for fd in reversed(fds):
+            try:
+                os.close(fd)
+            except OSError as error:
+                close_errors.append(error)
+        if close_errors:
+            if primary is not None:
+                primary.add_note(f"publish root close failed: {close_errors[0]}")
+            else:
+                raise close_errors[0]
+
+
+def _verify_existing(root_fd: int, name: str, expected: Mapping[str, bytes], assert_intact) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    assert_intact()
+    package_fd = os.open(name, flags, dir_fd=root_fd)
+    with _closing_fd(package_fd):
+        package_stat = os.fstat(package_fd)
+        pages_fd = os.open("pages", flags, dir_fd=package_fd)
+        with _closing_fd(pages_fd):
+            pages_stat = os.fstat(pages_fd)
+            expected_top = {key for key in expected if "/" not in key} | {"pages"}
+            expected_pages = {key.split("/", 1)[1] for key in expected if key.startswith("pages/")}
+            if set(os.listdir(package_fd)) != expected_top or set(os.listdir(pages_fd)) != expected_pages:
+                raise ValueError("publish package tree differs from approved export")
+            for key, raw in expected.items():
+                parent, leaf = (pages_fd, key.split("/", 1)[1]) if key.startswith("pages/") else (package_fd, key)
+                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+                with _closing_fd(fd):
+                    before = os.fstat(fd)
+                    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                        raise ValueError("unsafe publish package file")
+                    with os.fdopen(fd, "rb", closefd=False) as stream:
+                        found = stream.read()
+                    after = os.fstat(fd)
+                    entry = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                    if _stable_file_stat(before) != _stable_file_stat(after) or (entry.st_dev, entry.st_ino) != (before.st_dev, before.st_ino) or found != raw:
+                        raise ValueError("publish package bytes differ from approved export")
+            current_pages = os.stat("pages", dir_fd=package_fd, follow_symlinks=False)
+            current_package = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            if (current_pages.st_dev, current_pages.st_ino) != (pages_stat.st_dev, pages_stat.st_ino) or (current_package.st_dev, current_package.st_ino) != (package_stat.st_dev, package_stat.st_ino):
+                raise ValueError("publish package directories changed during verification")
+            assert_intact()
+
+
+def _candidates(root_fd: int, canonical_name: str) -> list[str]:
+    suffix = canonical_name[8:]
+    return [name for name in os.listdir(root_fd) if len(name) > 8 and name[:8].isdigit() and name[8:] == suffix]
 
 
 def export_v4_publish_package(
@@ -166,34 +278,73 @@ def export_v4_publish_package(
 
     root = Path(publish_root) if publish_root is not None else V4_PUBLISH_ROOT
     canonical = root / _package_directory(state, result)
-    if canonical.exists():
-        raise ValueError(
-            f"canonical v4 publish package already exists; "
-            f"never overwrite by hand: {canonical}"
-        )
-    staging = root / f".{uuid.uuid4().hex}-staging"
-    try:
-        staging.mkdir(parents=True, exist_ok=False)
-        (staging / "pages").mkdir()
-        contract_payloads = _contract_payload(result)
-        contract_paths: dict[str, Path] = {}
-        for filename in V4_CANONICAL_CONTRACT_FILES:
-            path = staging / filename
-            _write_json(path, contract_payloads[filename])
-            contract_paths[filename] = path
-        for name, raw in page_bytes.items():
-            (staging / name).write_bytes(raw)
-        (staging / "contact-sheet.png").write_bytes(contact)
-        _write_json(
-            staging / "publish-attestation.json",
-            publish_attestation.model_dump(mode="json"),
-        )
-        canonical.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(staging, canonical)
-    except BaseException:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-        raise
+    contract_payloads = _contract_payload(result)
+    expected = {name: _json_bytes(contract_payloads[name]) for name in V4_CANONICAL_CONTRACT_FILES}
+    expected.update(page_bytes)
+    expected["contact-sheet.png"] = contact
+    expected["publish-attestation.json"] = _json_bytes(publish_attestation.model_dump(mode="json"))
+    with _root_lease(root) as (root_fd, assert_intact):
+        candidates = _candidates(root_fd, canonical.name)
+        if len(candidates) > 1:
+            raise ValueError("ambiguous existing publish packages")
+        if candidates:
+            canonical = root / candidates[0]
+            _verify_existing(root_fd, canonical.name, expected, assert_intact)
+        else:
+            staging = f".{uuid.uuid4().hex}-staging"
+            os.mkdir(staging, 0o700, dir_fd=root_fd)
+            created = os.stat(staging, dir_fd=root_fd, follow_symlinks=False)
+            primary = None
+            try:
+                stage_fd = os.open(staging, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+                with _closing_fd(stage_fd):
+                    source_info = os.fstat(stage_fd)
+                    os.mkdir("pages", dir_fd=stage_fd)
+                    pages_fd = os.open("pages", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage_fd)
+                    with _closing_fd(pages_fd):
+                        for name, raw in expected.items():
+                            parent, leaf = (pages_fd, name.split("/", 1)[1]) if name.startswith("pages/") else (stage_fd, name)
+                            fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+                            with _closing_fd(fd):
+                                remaining = memoryview(raw)
+                                while remaining:
+                                    count = os.write(fd, remaining)
+                                    if count <= 0:
+                                        raise OSError("publish file write made no progress")
+                                    remaining = remaining[count:]
+                    fingerprint = fingerprint_directory_at(stage_fd)
+                    _fsync_staged_tree_fd(stage_fd)
+                    assert_intact()
+                    entry = os.stat(staging, dir_fd=root_fd, follow_symlinks=False)
+                    if (entry.st_dev, entry.st_ino) != (source_info.st_dev, source_info.st_ino) or fingerprint_directory_at(stage_fd) != fingerprint:
+                        raise ValueError("publish staging tree changed")
+                    try:
+                        _rename_noreplace(staging, canonical.name, root_fd, root_fd)
+                    except OSError as error:
+                        if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                            raise
+                        _verify_existing(root_fd, canonical.name, expected, assert_intact)
+                    else:
+                        entry = os.stat(canonical.name, dir_fd=root_fd, follow_symlinks=False)
+                        if (entry.st_dev, entry.st_ino) != (source_info.st_dev, source_info.st_ino):
+                            raise ValueError("published package identity changed")
+                        os.fsync(root_fd)
+                    _verify_existing(root_fd, canonical.name, expected, assert_intact)
+            except BaseException as error:
+                primary = error
+                raise
+            finally:
+                try:
+                    current = os.stat(staging, dir_fd=root_fd, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino) != (created.st_dev, created.st_ino):
+                        raise ValueError("staging entry changed; cleanup refused")
+                    _remove_tree_at(root_fd, staging)
+                except FileNotFoundError:
+                    pass
+                except BaseException as cleanup_error:
+                    if primary is None:
+                        raise
+                    primary.add_note(f"publish staging cleanup failed: {cleanup_error}")
 
     return PublishArtifactsV4(
         package_directory=canonical,

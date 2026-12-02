@@ -11,7 +11,7 @@ sentence-transformers
 python-dotenv
 requests
 Pillow
-pydantic
+pydantic>=2.12,<3
 streamlit
 watchdog
 pytest

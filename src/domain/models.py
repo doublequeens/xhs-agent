@@ -14,6 +14,7 @@ class DomainContext(BaseModel):
         "explicit",
         "explicit_domain_default_subdomain",
         "inferred",
+        "semantic",
         "default",
     ]
     classification_confidence: float = Field(ge=0, le=1)

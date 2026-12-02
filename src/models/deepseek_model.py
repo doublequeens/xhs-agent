@@ -29,20 +29,10 @@ class DeepSeekModel(BaseLLMModel):
             ChatDeepSeek: An instance of the chat model.
         """
         if self._chat_model is None:
+            options = {**self.extra_kwargs, "timeout": 480, "max_retries": 0}
             model = ChatDeepSeek(
-                model=self.model_name,
-                api_key=self.api_key,
-                temperature=self.temperature,
-                timeout=480,
-                max_retries=0,
-                reasoning_effort="max",
-                extra_body={"thinking": {"type": "enabled"}},
-                # Same idle-gateway hazard as the GLM path: thinking-enabled
-                # generations must stream so long thinking phases keep bytes
-                # flowing; reasoning stays in additional_kwargs.reasoning_content
-                # and never pollutes the parsed JSON content.
-                streaming=True,
-                **self.extra_kwargs
+                model=self.model_name, api_key=self.api_key,
+                temperature=self.temperature, **options,
             )
             if self.tools:
                 model = model.bind_tools(self.tools)
@@ -52,12 +42,8 @@ class DeepSeekModel(BaseLLMModel):
     
     def execute(self, messages: List[BaseMessage]) -> dict:
         chat_model = self.get_chat_model()
-        # deepseek-v4-pro runs with reasoning_effort="max" + thinking, the
-        # same long-generation class as GLM-5.3: measured peers complete in
-        # 6-8 minutes.  Give it a wall-clock cap (900s) above the real
-        # generation envelope; streaming keeps bytes flowing so only true
-        # hangs hit this bound.
-        response = invoke_with_hard_timeout(chat_model, messages, hard_timeout=900)
+        # Bound the entire invocation and own retries in the shared guard.
+        response = invoke_with_hard_timeout(chat_model, messages, hard_timeout=480)
 
         content = response.content
 

@@ -78,6 +78,7 @@ class ProviderConfig:
     model: str = "gemini-3.1-flash-image"
     api_key: str = field(default="", repr=False, compare=False)
     endpoint: str | None = None
+    text_model: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider, str) or not self.provider.strip():
@@ -88,6 +89,10 @@ class ProviderConfig:
             raise ValueError("endpoint must be a string or None")
         if not isinstance(self.api_key, str):
             raise ValueError("api_key must be a string")
+        if self.text_model is not None and (
+            not isinstance(self.text_model, str) or not self.text_model.strip()
+        ):
+            raise ValueError("text_model must be a non-empty string or None")
 
     def __repr__(self) -> str:
         endpoint = f", endpoint={_redacted_endpoint(self.endpoint)!r}" if self.endpoint else ""
@@ -238,6 +243,7 @@ class ImageGenerationRequest:
     width: int
     height: int
     prompt_sha256: str
+    aspect_ratio: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

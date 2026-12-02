@@ -46,6 +46,11 @@ class XHSVectorMemory:
             metadatas=[safe_metadata],
         )
 
+    def add_content_if_absent(self, *, content_id: str, embedding_text: str, metadata: dict[str, Any]) -> None:
+        embedding = embed_texts([embedding_text])[0]
+        self.collection.add(ids=[content_id], documents=[embedding_text],
+                            embeddings=[embedding], metadatas=[self._sanitize_metadata(metadata)])
+
     def query_similar(
         self,
         *,

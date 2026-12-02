@@ -362,3 +362,40 @@ def test_legacy_generated_image_accepts_default_empty_provenance_on_reentry(tmp_
         "response_sha256": "",
         "generated_at": "",
     }
+
+
+def test_composite_fallback_source_resolves_to_its_final_leg():
+    """Run 2026-09-22T0226: the authoring model emitted a composite source
+    ("search_then_generate") as a directive's fallback_source; the adapter
+    raised "ambiguous composite fallback" and killed the run at asset
+    resolution. A composite used as a fallback deterministically resolves to
+    its final leg — the composite's own fallback — instead of crashing."""
+    directive = AssetDirectiveV4(
+        directive_id="asset-1",
+        page_id="page-1",
+        role="texture",
+        purpose="texture",
+        supports_fragment_refs=("fragment-1",),
+        required=False,
+        preferred_source="search",
+        fallback_source="search_then_generate",
+        query_or_prompt="texture",
+    )
+    adapted = adapt_asset_directive_v4(directive)
+    assert adapted.preferred_source == "search"
+    assert adapted.fallback_source == "generate"
+
+    swapped = AssetDirectiveV4(
+        directive_id="asset-1",
+        page_id="page-1",
+        role="texture",
+        purpose="texture",
+        supports_fragment_refs=("fragment-1",),
+        required=False,
+        preferred_source="generate",
+        fallback_source="generate_then_search",
+        query_or_prompt="texture",
+    )
+    adapted_swapped = adapt_asset_directive_v4(swapped)
+    assert adapted_swapped.preferred_source == "generate"
+    assert adapted_swapped.fallback_source == "search"

@@ -29,7 +29,7 @@ from src.visual_runtime.checkpointing import (
     delete_all_checkpoints,
     delete_checkpoint_thread,
 )
-from src.models import set_default_provider
+from src.models import set_default_provider, validate_provider
 from src.publishing.artifacts import (
     PublishArtifacts,
     _export_verified_state_snapshot,
@@ -225,7 +225,8 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--yes", "-y", action="store_true", help="Skip the confirmation prompt for --clear-all")
     parser.add_argument("--focus_keyword", type=str, help="Focus keyword for the post")
     parser.add_argument("--topic_num", type=int, default=5, help="Topic of the post")
-    parser.add_argument("--provider", type=str, help="Model provider (glm, gemini, deepseek)")
+    parser.add_argument("--provider", type=str, help="Content model provider (glm, gemini, deepseek)")
+    parser.add_argument("--review-provider", type=str, help="R1/R2 model provider (default: deepseek)")
     review_group = parser.add_mutually_exclusive_group()
     review_group.add_argument(
         "--review-materialize", metavar="RUN",
@@ -304,6 +305,7 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
         or args.subdomain
         or args.focus_keyword is not None
         or args.provider
+        or args.review_provider
         or args.topic_num != parser.get_default("topic_num")
     ):
         parser.error("v4 review operations require only an existing RUN identity")
@@ -331,9 +333,59 @@ def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def resolve_provider_configuration(args: argparse.Namespace, values: dict) -> tuple[tuple[str, str], dict]:
+    """Pin legacy configuration and reject attempts to change an existing run."""
+    updates = {}
+    resolved = []
+    for field, flag, default in (
+        ("content_provider", getattr(args, "provider", None), "glm"),
+        ("review_provider", getattr(args, "review_provider", None), "deepseek"),
+    ):
+        stored = values.get(field)
+        requested = validate_provider(flag) if flag else None
+        if stored:
+            stored = validate_provider(stored)
+            if requested and requested != stored:
+                raise RunRegistryError(f"{field} is pinned to {stored}; omit the conflicting flag or start a new run")
+            resolved.append(stored)
+        else:
+            selected = requested or default
+            updates[field] = selected
+            resolved.append(selected)
+    return (resolved[0], resolved[1]), updates
+
+
+def _validate_model_credentials(providers, *, include_visual: bool) -> None:
+    names = {"glm": "ZHIPUAI_API_KEY", "deepseek": "DEEPSEEK_API_KEY", "gemini": "GEMINI_API_KEY"}
+    required = dict.fromkeys(names[validate_provider(provider)] for provider in providers)
+    if include_visual:
+        required.setdefault("GEMINI_API_KEY", None)
+    missing = [name for name in required if not os.environ.get(name, "").strip()]
+    if missing:
+        raise ValueError("Missing model credentials: " + ", ".join(missing))
+
+
+def validate_provider_credentials(content_provider: str, review_provider: str) -> None:
+    """Validate production credentials without constructing clients."""
+    _validate_model_credentials((content_provider, review_provider), include_visual=True)
+
+
+def validate_terminal_review_credentials(kind, answer, providers):
+    """Check only models the selected terminal action immediately resumes."""
+    if kind == "v4_human_review" and answer == "YES":
+        return
+    if kind == "v4_copy_review" and answer == "NO":
+        _validate_model_credentials(providers, include_visual=False)
+    else:
+        _validate_model_credentials((), include_visual=True)
+
+
 def create_initial_state(args: argparse.Namespace, *, workflow_version: str = "llm_scene_v4") -> dict:
     return {
+        "content_provider": validate_provider(getattr(args, "provider", None) or "glm"),
+        "review_provider": validate_provider(getattr(args, "review_provider", None) or "deepseek"),
         "interactive": True,
+        "copy_review_required_v4": workflow_version == "llm_scene_v4",
         "creator_profile": COMMUTING_BEAUTY_WOMEN_V1,
         "domain": args.domain,
         "subdomain": args.subdomain,
@@ -409,7 +461,7 @@ def extract_run_updates(values: dict, last_node: str | None = None) -> dict[str,
         "subdomain": _value(context, "subdomain") or values.get("subdomain"),
         "title": _value(package, "title"),
         "topic_summary": _value(package, "topic") or candidate,
-        "last_node": values.get("current_node") or last_node,
+        "last_node": last_node or values.get("current_node"),
     }
     return {name: value for name, value in fields.items() if isinstance(value, str) and value}
 
@@ -454,29 +506,20 @@ def _is_missing_selected_v4_graph(error: BaseException) -> bool:
 
 
 def _prepare_run_for_resume(registry: RunRegistry, run: AgentRun) -> AgentRun:
-    """Validate and mark an explicitly selected run without losing v4 state."""
+    """Validate an explicitly selected run without mutating its lifecycle."""
 
-    if run.workflow_version not in ("llm_scene_v4", "llm_scene_v5"):
+    if run.workflow_version != "llm_scene_v4":
         raise RunRegistryError(
-            "old checkpoint workflow_version="
-            f"{run.workflow_version!r} is unsupported; remove the old checkpoint "
-            "and create a new supported run"
+            "unsupported production workflow_version="
+            f"{run.workflow_version!r}; normal CLI resume supports only llm_scene_v4 production"
         )
+    if run.run_mode != "production":
+        raise RunRegistryError("only v4 production runs can be resumed by the normal CLI")
     if run.execution_state not in V4_RESUMABLE_EXECUTION_STATES:
         raise RunRegistryError(
             f"v4 run {run.thread_id!r} in state {run.execution_state} cannot be resumed"
         )
-    state = (
-        "WAITING_HUMAN"
-        if run.execution_state == "WAITING_HUMAN"
-        else "RUNNING"
-    )
-    return _update_run_lifecycle(
-        registry,
-        run.thread_id,
-        execution_state=state,
-        error_summary=None,
-    )
+    return run
 
 
 def _mark_loaded_run_running(
@@ -499,7 +542,6 @@ def _mark_loaded_run_running(
             registry,
             thread_id,
             execution_state=state,
-            error_summary=None,
             **updates,
         )
     return _update_run_lifecycle(
@@ -552,6 +594,10 @@ def create_new_v4_run(
     """Persist a new run identity before selecting or constructing its graph."""
 
     _require_new_runs_enabled()
+    if workflow_version != "llm_scene_v4" or run_mode != "production":
+        raise RunRegistryError("v5 production is unsupported by the normal CLI")
+    if os.environ.get("XHS_V5_SHADOW") == "1" or os.environ.get("XHS_V5_SHADOW_WORKFLOW"):
+        raise RunRegistryError("v5 experiment selection is unsupported for new production runs")
     return registry.create_run(
         thread_id,
         focus_keyword,
@@ -569,9 +615,7 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
             registry,
             thread_id=thread_id,
             focus_keyword=args.focus_keyword,
-            workflow_version=(
-                "llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4"
-            ),
+            workflow_version="llm_scene_v4",
         )
         return thread_id, True
     if args.thread_id:
@@ -589,10 +633,8 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
             run = registry.get_by_run_id(int(args.resume))
         if run is None:
             raise RunRegistryError(f"找不到要恢复的任务：{args.resume}")
-        if run.execution_state == "WAITING_HUMAN" and not args.review_reference:
-            raise RunRegistryError(
-                "WAITING_HUMAN v4 resume requires --review-reference reference.json"
-            )
+        if run.workflow_version != "llm_scene_v4" or run.run_mode != "production":
+            _prepare_run_for_resume(registry, run)
         _prepare_run_for_resume(registry, run)
         return run.thread_id, False
     runs = registry.list_resumable()
@@ -603,9 +645,7 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
             registry,
             thread_id=thread_id,
             focus_keyword=args.focus_keyword,
-            workflow_version=(
-                "llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4"
-            ),
+            workflow_version="llm_scene_v4",
         )
         return thread_id, True
     _print_run_choices(runs, output_fn)
@@ -618,9 +658,7 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
                 registry,
                 thread_id=thread_id,
                 focus_keyword=args.focus_keyword,
-                workflow_version=(
-                    "llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4"
-                ),
+                workflow_version="llm_scene_v4",
             )
             return thread_id, True
         if choice == "q":
@@ -1171,82 +1209,127 @@ def sync_run_from_graph(
     )
 
 
+def collect_v4_terminal_review(state, kind, *, input_fn=input, output_fn=print,
+                               interactive=None, credential_preflight=None):
+    """Collect an intent against freshly verified checkpoint evidence."""
+    from src.review.terminal import prepare_review, build_resume_response
+    from src.schemas.v4.review import HumanReviewIntentV4
+
+    try:
+        info = prepare_review(state, kind)
+        label = "文案" if kind == "v4_copy_review" else "视觉"
+        output_fn(f"{label}审核预览：{info['preview_uri']}")
+        aesthetic = info.get("aesthetic")
+        if aesthetic and not aesthetic["passed"]:
+            output_fn("审美检查未通过：")
+            for issue in aesthetic["issues"]:
+                output_fn(f"- {issue}")
+            output_fn("选择 YES 表示明确接受上述审美问题并继续发布。")
+        if interactive is None:
+            interactive = sys.stdin.isatty()
+        if not interactive:
+            output_fn("审核已暂停；请在交互终端使用 --resume 继续。")
+            return None
+        while True:
+            answer = input_fn("通过审核？请输入 YES 或 NO：").strip().upper()
+            if answer not in ("YES", "NO"):
+                output_fn("请输入 YES 或 NO。")
+                continue
+            feedback = ""
+            if answer == "NO":
+                feedback = input_fn("请输入修改意见：").strip()
+                if not feedback:
+                    output_fn("修改意见不能为空。")
+                    continue
+            try:
+                response = build_resume_response(state, kind, answer, feedback, info["binding"])
+            except Exception as exc:
+                output_fn(f"审核预览验证失败：{exc}")
+                return None
+            if kind == "v4_human_review":
+                try:
+                    HumanReviewIntentV4.model_validate(response["intent"])
+                except ValueError as exc:
+                    output_fn(f"审核无法继续：{exc}")
+                    continue
+            if credential_preflight is not None and not (kind == "v4_human_review" and answer == "YES"):
+                try:
+                    credential_preflight(kind, answer)
+                except ValueError as exc:
+                    output_fn(f"审核无法继续：{exc}")
+                    return None
+            return response
+    except (EOFError, KeyboardInterrupt):
+        output_fn("审核已暂停，可使用 --resume 继续。")
+        return None
+    except Exception as exc:
+        output_fn(f"审核预览验证失败：{exc}")
+        return None
+
+
 def stream_graph_until_stop(
-    graph,
-    run_input,
-    config,
-    *,
-    registry: RunRegistry | None = None,
-    thread_id: str | None = None,
-    review_input_state: dict[str, bool] | None = None,
+    graph, run_input, config, *, registry: RunRegistry | None = None,
+    thread_id: str | None = None, review_input_state: dict[str, bool] | None = None,
+    input_fn=input, output_fn=print, interactive=None, credential_preflight=None,
+    resume_updates=None,
 ) -> bool:
     next_input = run_input
-
     while True:
-        interrupted = False
-        v4_review_wait = False
-        for output in graph.stream(next_input, config=config):
-            for key, value in output.items():
-                if key == "__interrupt__":
-                    interrupted = True
-                    interrupt_event = value[0]
-                    payload = interrupt_event.value
-                    if not isinstance(payload, dict):
-                        raise ValueError("Interrupt payload must be a dict.")
-                    if registry is not None and thread_id is not None:
-                        _update_run_lifecycle(
-                            registry,
-                            thread_id,
-                            status="awaiting_review",
-                        )
-                    if review_input_state is not None:
-                        review_input_state["bound"] = True
-                    try:
-                        response = collect_interrupt_response(payload)
-                    except V4ReviewRequired as pending:
-                        # v4 review happens through the local review CLI
-                        # (Task 16B); resume later with --resume after
-                        # --review-submit has appended the decision.
-                        if registry is not None and thread_id is not None:
-                            _update_run_lifecycle(
-                                registry,
-                                thread_id,
-                                status="awaiting_review",
-                                execution_state="WAITING_HUMAN",
-                            )
-                        index = pending.payload.get("workspace_index")
-                        print(
-                            "v4 人工审核已就绪：先用 --review-show 查看 "
-                            f"(index: {index})，再 --review-submit 提交决定，"
-                            f"最后用 --resume {thread_id} --review-reference reference.json 继续。"
-                        )
-                        v4_review_wait = True
-                        break
-                    if review_input_state is not None:
-                        review_input_state["bound"] = False
-                    next_input = Command(resume=response)
-                    if registry is not None and thread_id is not None:
-                        _update_run_lifecycle(
-                            registry,
-                            thread_id,
-                            status="running",
-                            error_summary=None,
-                        )
+        payload = None
+        # Read a durable interrupt without rerunning its node: rerunning may
+        # attempt to materialize evidence before the terminal can verify it.
+        if next_input is None and hasattr(graph, "get_state"):
+            snapshot = graph.get_state(config)
+            for task in getattr(snapshot, "tasks", ()) or ():
+                interrupts = getattr(task, "interrupts", ()) or ()
+                if interrupts:
+                    payload = interrupts[0].value
                     break
-
-                print(f"Finished processing node: {key}")
-                if registry is not None and thread_id is not None:
-                    sync_run_from_graph(registry, graph, config, thread_id, key)
-            if interrupted:
-                break
-
-        if interrupted and not v4_review_wait:
-            continue
-        if v4_review_wait:
-            return None
-
-        if not interrupted:
+        iterator = graph.stream(next_input, config=config) if payload is None else ()
+        try:
+            for output in iterator:
+                for key, value in output.items():
+                    if key == "__interrupt__":
+                        payload = value[0].value
+                        if not isinstance(payload, dict):
+                            raise ValueError("Interrupt payload must be a dict.")
+                        break
+                    if review_input_state is not None and key in {"copy_review", "human_review"}:
+                        review_input_state["bound"] = False
+                    print(f"Finished processing node: {key}")
+                    if registry is not None and thread_id is not None:
+                        sync_run_from_graph(registry, graph, config, thread_id, key)
+                if payload is not None:
+                    break
+        finally:
+            close = getattr(iterator, "close", None)
+            if close is not None:
+                close()
+        if payload is None:
             return export_completed_publish_package(graph, config)
+        if not isinstance(payload, dict):
+            raise ValueError("Interrupt payload must be a dict.")
+        if registry is not None and thread_id is not None:
+            _update_run_lifecycle(registry, thread_id, status="awaiting_review",
+                                  execution_state="WAITING_HUMAN")
+        if review_input_state is not None:
+            review_input_state["bound"] = True
+        kind = payload.get("kind")
+        if kind in {"v4_copy_review", "v4_human_review"}:
+            state = graph.get_state(config).values
+            response = collect_v4_terminal_review(
+                state, kind, input_fn=input_fn, output_fn=output_fn,
+                interactive=interactive, credential_preflight=credential_preflight)
+            if response is None:
+                return None
+        else:
+            response = collect_interrupt_response(payload)
+            if review_input_state is not None:
+                review_input_state["bound"] = False
+        next_input = Command(resume=response, update=resume_updates or {})
+        resume_updates = None
+        if registry is not None and thread_id is not None:
+            _update_run_lifecycle(registry, thread_id, status="running", error_summary=None)
 
 
 def main():
@@ -1262,6 +1345,8 @@ def main():
     checkpoint_loaded = False
     review_input_state = {"bound": False}
     review_reference_failure = False
+    preserve_resume_preflight = False
+    streaming_started = False
     try:
         if args.runs:
             for run in registry.list_recent(20):
@@ -1302,19 +1387,9 @@ def main():
             init_message += f" with topic number: {args.topic_num}."
         print(init_message)
 
-        if args.provider:
-            set_default_provider(args.provider)
-
         persisted_run = registry.get_by_thread_id(thread_id)
-        requested_version = (
-            os.environ.get("XHS_V5_SHADOW_WORKFLOW")
-            or ("llm_scene_v5" if os.environ.get("XHS_V5_SHADOW") == "1" else "llm_scene_v4")
-        )
         workflow_context = select_workflow_context(
-            registry,
-            thread_id,
-            requested_version=requested_version,
-            run_mode="production",
+            registry, thread_id, run_mode="production",
         )
         if persisted_run is None:
             raise RunRegistryError(
@@ -1327,8 +1402,6 @@ def main():
         )
         graph_ready = True
 
-        database = XHSMemoryManager("data/xhs_memory.db")
-        database.init_db("memory/schema.sql")
         initial_state = create_initial_state(args, workflow_version=workflow_context.workflow_version)
         initial_state["run_output_dir"] = _resolve_run_output_dir(thread_id)
         initial_state.update(
@@ -1350,17 +1423,21 @@ def main():
         )
         checkpoint_loaded = True
 
+        if not is_new and not current_state.values:
+            preserve_resume_preflight = True
+            raise RunRegistryError("所选任务的 LangGraph checkpoint 不存在，请使用 --new 创建新任务")
+        try:
+            providers, provider_updates = resolve_provider_configuration(args, current_state.values)
+        except (ValueError, RunRegistryError):
+            preserve_resume_preflight = not is_new
+            raise
+
         waiting_human = (
             workflow_context.workflow_version == "llm_scene_v4"
-            and tuple(current_state.next) == ("human_review",)
+            and tuple(current_state.next) in (("human_review",), ("copy_review",))
         )
-        if waiting_human and not args.review_reference:
-            review_reference_failure = True
-            raise RunRegistryError(
-                "WAITING_HUMAN v4 resume requires --review-reference reference.json"
-            )
         if args.review_reference:
-            if not waiting_human or args.resume in (None, ""):
+            if tuple(current_state.next) != ("human_review",) or args.resume in (None, ""):
                 raise RunRegistryError(
                     "--review-reference requires an explicit WAITING_HUMAN v4 --resume RUN"
                 )
@@ -1369,24 +1446,55 @@ def main():
             except RunRegistryError:
                 review_reference_failure = True
                 raise
+            # Verify the persisted decision against the checkpoint, workspace,
+            # source contracts and bytes before deciding whether models are needed.
+            verify_args = argparse.Namespace(**vars(args))
+            verify_args.review_verify = thread_id
+            try:
+                verified_decision = run_v4_review_cli(
+                    verify_args, registry, output_fn=lambda _message: None,
+                )
+            except Exception:
+                review_reference_failure = True
+                raise
             run_input = Command(
+                update=provider_updates,
                 resume={
                     "review_reference": review_reference.model_dump(mode="json"),
                 }
             )
 
+        if not (current_state.values and not current_state.next):
+            needs_models = not waiting_human or (args.review_reference and verified_decision.action not in (
+                "APPROVE", "AESTHETIC_OVERRIDE"
+            ))
+            if needs_models:
+                try:
+                    validate_provider_credentials(*providers)
+                except ValueError:
+                    preserve_resume_preflight = not is_new
+                    raise
+            set_default_provider(providers[0])
+            if current_state.values and provider_updates and not waiting_human:
+                graph.update_state(config, provider_updates)
+            elif not current_state.values:
+                initial_state.update(provider_updates)
+
+        database = XHSMemoryManager("data/xhs_memory.db")
+        database.init_db("memory/schema.sql")
         if args.thread_id:
             backfill_legacy_run(registry, thread_id, current_state)
         if not current_state.values:
-            if not is_new and args.resume is not None:
+            if not is_new:
                 raise RunRegistryError("所选任务的 LangGraph checkpoint 不存在，请使用 --new 创建新任务")
             print("No existing state found, starting a new run...")
         else:
-            _mark_loaded_run_running(
-                registry,
-                thread_id,
-                **extract_run_updates(current_state.values),
-            )
+            if waiting_human:
+                review_input_state["bound"] = True
+            else:
+                _mark_loaded_run_running(
+                    registry, thread_id, **extract_run_updates(current_state.values),
+                )
             print("Found existing state, resuming from the latest checkpoint...")
             # A resumed run gets a fresh design/render QA loop budget. The
             # failure counters persist across attempts, so a run interrupted
@@ -1416,6 +1524,10 @@ def main():
                 _record_publish_export_failure(registry, thread_id)
             return
 
+        def review_preflight(kind, answer):
+            validate_terminal_review_credentials(kind, answer, providers)
+
+        streaming_started = True
         exported = stream_graph_until_stop(
             graph,
             run_input,
@@ -1423,9 +1535,11 @@ def main():
             registry=registry,
             thread_id=thread_id,
             review_input_state=review_input_state,
+            credential_preflight=review_preflight,
+            resume_updates=provider_updates if waiting_human and not args.review_reference else None,
         )
         if exported is None:
-            # The run is WAITING_HUMAN for the local review CLI; the registry
+            # The run is WAITING_HUMAN for a terminal or advanced review; the registry
             # already carries the awaiting_review status — do not misreport
             # it as a publish export failure (run 47 restart).
             pass
@@ -1439,7 +1553,7 @@ def main():
         else:
             _record_publish_export_failure(registry, thread_id)
     except Exception as exc:
-        if thread_id is not None:
+        if thread_id is not None and not preserve_resume_preflight:
             try:
                 run = registry.get_by_thread_id(thread_id)
                 if run is not None:
@@ -1458,11 +1572,26 @@ def main():
                                 and _is_missing_selected_v4_graph(exc)
                                 else "INTERRUPTED_RETRYABLE"
                             )
+                        failure_updates = {}
+                        if streaming_started:
+                            try:
+                                tasks = getattr(graph.get_state(config), "tasks", ()) or ()
+                                failed_names = [
+                                    task.name for task in tasks
+                                    if getattr(task, "error", None) is not None
+                                    and isinstance(getattr(task, "name", None), str)
+                                    and task.name
+                                ]
+                                if len(failed_names) == 1:
+                                    failure_updates["last_node"] = failed_names[0]
+                            except Exception:
+                                pass  # Retain the last completed node when metadata is unavailable.
                         _update_run_lifecycle(
                             registry,
                             thread_id,
                             execution_state=failure_state,
                             error_summary=exception_summary(exc),
+                            **failure_updates,
                         )
                     else:
                         _update_run_lifecycle(

@@ -26,6 +26,41 @@ _ROUTE_FOR_LAYER = {
     "COMPOSITION": "composition_reviser", "LAYOUT": "layout_reviser", "RENDER": "render", "AESTHETIC": "visual_critic",
 }
 
+# Logical invalidation contracts (revisions._INVALIDATION) mapped to the
+# concrete graph state channels they must clear. Run 2026-09-20T150029: the
+# stale failed design_plan_qa_result survived an AUTHORING revision, so the
+# next revision found two failed hard-gate results and crashed with
+# "requires exactly one failed Q0-Q3 state result".
+_INVALIDATION_CHANNELS = {
+    "semantic_content_model": ("semantic_content_model", "semantic_content_model_v4", "semantic_model"),
+    "semantic_qa_result": ("semantic_qa_result", "semantic_qa"),
+    "page_brief_set": ("page_brief_set", "page_brief_set_v4", "page_briefs", "narrative", "carousel_narrative"),
+    "visual_direction_plan": ("visual_direction_plan",),
+    "authoring_qa_result": ("authoring_qa_result", "authoring_qa"),
+    "asset_manifest": ("asset_manifest", "asset_manifest_v4", "assets", "asset_resolution_result", "asset_resolution_result_v4", "asset_resolution_result_sha256_v4", "asset_transaction_evidence", "unresolved_optional_assets", "artifact_paths", "asset_transaction_paths"),
+    "carousel_design_plan": ("carousel_design_plan", "carousel_design_plan_v4", "layout_programs", "layout_program", "compiled_pages"),
+    "design_plan_qa_result": ("design_plan_qa_result", "design_plan_qa_result_v4", "design_metrics_qa_result"),
+    "render_manifest": ("render_manifest", "render_manifest_v4"),
+    "render_qa_result": ("render_qa_result", "render_qa_result_v4"),
+    "visual_critique": ("visual_critique", "visual_critique_v4"),
+    "human_review": (
+        "review_workspace", "review_workspace_v4", "review_workspace_reference", "review_workspace_reference_v4",
+        "human_review_decision",
+        "human_review_decision_v4",
+        "human_review_decision_reference",
+        "human_review_decision_reference_v4",
+    ),
+    "final_policy_attestation": ("final_policy_attestation", "final_policy_attestation_v4", "final_policy_guard_passed_v4"),
+}
+
+
+def _invalidation_clears(invalidation: Any) -> dict[str, None]:
+    clears: dict[str, None] = {}
+    for contract in invalidation.downstream_contracts:
+        for channel in _INVALIDATION_CHANNELS.get(contract, ()):
+            clears[channel] = None
+    return clears
+
 
 def _canonical(value: Any, model_type: type, label: str) -> Any:
     """Revalidate one contract through its strict canonical-JSON boundary.
@@ -104,6 +139,13 @@ def _first_value(state: Mapping[str, Any], *keys: str) -> Any:
 
 
 def _issue_failure(*, node: str, code: str, page_id: str | None, fragment_id: str | None, region: str | None) -> NormalizedFailureV4:
+    # Empty identity strings are absent identities (run 2026-09-20T1705:
+    # a Q1 issue carried fragment_id="" and the fingerprint boundary
+    # correctly rejected the ("",) tuple); normalize them to the absent forms
+    # instead of crashing the revision derivation.
+    page_id = page_id or None
+    fragment_id = fragment_id or None
+    region = region or None
     fingerprint = FailureFingerprintV4.create(
         node=node, page_id=page_id or "all", failure_code=code,
         affected_fragment_ids=() if fragment_id is None else (fragment_id,), geometry_region=region,
@@ -166,6 +208,17 @@ def _result_from_state(state: Mapping[str, Any]) -> object:
 
 
 def _normalized_failures_from_state(state: Mapping[str, Any]) -> tuple[NormalizedFailureV4, ...]:
+    # A freshly failed Q0-Q3 result always takes precedence over any
+    # normalized tuple: the tuple was consumed by the prior revision
+    # derivation, and a producing node's re-entry publishes newer evidence.
+    # Without this precedence a checkpointed tuple beside a fresh failed
+    # result traps every resume in the mix guard (run 2026-09-20T1705).
+    try:
+        fresh = _result_from_state(state)
+    except ValueError:
+        fresh = None
+    if fresh is not None:
+        return _failures_from_result(fresh)
     if state.get("normalized_failures_v4") is None:
         return _failures_from_result(_result_from_state(state))
     values = state["normalized_failures_v4"]
@@ -173,6 +226,27 @@ def _normalized_failures_from_state(state: Mapping[str, Any]) -> tuple[Normalize
         raise ValueError("v4 revision node requires exact normalized failure tuple")
     for value in values:
         value.validate_contract()
+    if any(item.failure_code == "HUMAN_REVIEW_ASSET_REJECTED" for item in values):
+        from src.review.v4_decisions import route_after_human_review_v4, _restore_route_context_inputs
+        from src.schemas.v4.review import HumanReviewRouteContextV4, HumanReviewRouteEvidenceV4
+        try:
+            context = _canonical(state.get("human_review_route_context_v4"), HumanReviewRouteContextV4, "human review route context")
+            evidence = _canonical(state.get("human_review_route_evidence_v4"), HumanReviewRouteEvidenceV4, "human review route evidence")
+            if route_after_human_review_v4({"human_review_route_context_v4": context, "human_review_route_evidence_v4": evidence}) != "asset_resolver":
+                raise ValueError
+            _, inputs = _restore_route_context_inputs(context)
+            if (inputs.artifact_paths.identity.run_id != state.get("run_id")
+                or inputs.artifact_paths.identity.candidate_id != state.get("candidate_id")
+                or inputs.artifact_paths.identity.revision_id != state.get("revision_id")):
+                raise ValueError
+            by_id = {item.asset_id: item for item in inputs.asset_manifest.items}
+            rejected = tuple(item for item in context.decision.asset_decisions if item.decision == "rejected")
+            expected = tuple(_issue_failure(node="V4_HUMAN_REVIEW", code="HUMAN_REVIEW_ASSET_REJECTED", page_id=by_id[item.asset_id].page_id, fragment_id=None, region=item.asset_id) for item in rejected)
+            if not expected or {item.fingerprint.canonical_sha256 for item in expected} != {item.fingerprint.canonical_sha256 for item in values}:
+                raise ValueError
+            return values
+        except Exception:
+            raise ValueError("human asset revision requires verified matching rejection") from None
     retained = (
         _first_value(state, "render_qa_result_v4", "render_qa_result"),
         _first_value(state, "design_plan_qa_result_v4", "design_plan_qa_result"),
@@ -185,6 +259,32 @@ def _normalized_failures_from_state(state: Mapping[str, Any]) -> tuple[Normalize
         # It must carry only the exact closed critic failure and every retained
         # hard gate must still be exact, validated and passed.
         if any(item.fingerprint.node != "V4_VISUAL_CRITIC" or item.failure_code != "AESTHETIC_REVIEW_FAILED" for item in values):
+            # Composition-originated authoring revision (run 2026-09-20T1637):
+            # placement surfaced an unplaceable page AFTER the authoring gate;
+            # exactly Q0/Q1 are retained (passed), Q2/Q3 never ran. Every
+            # failure must be AUTHORING-origin and the retained evidence
+            # exact, validated and passed.
+            if (
+                all(
+                    item.fingerprint.node == "V4_AUTHORING_QA"
+                    and item.failure_code == "PAGE_CONTENT_OVERSIZED"
+                    for item in values
+                )
+                and retained[0] is None
+                and retained[1] is None
+                and type(retained[2]) is AuthoringQAResultV4
+                and type(retained[3]) is SemanticQAResultV4
+            ):
+                try:
+                    retained[2].validate_integrity()
+                    retained[3].validate_integrity()
+                    if not retained[2].passed or not retained[3].passed:
+                        raise ValueError
+                except Exception:
+                    raise ValueError(
+                        "v4 composition-originated revision requires passed Q0/Q1 evidence"
+                    ) from None
+                return values
             raise ValueError("v4 revision node cannot mix non-aesthetic normalized failures with hard-QA evidence")
         expected = (RenderQAResultV4, DesignPlanQAResultV4, AuthoringQAResultV4, SemanticQAResultV4)
         if any(type(item) is not model for item, model in zip(retained, expected, strict=True)):
@@ -274,11 +374,85 @@ def revision_node(
         page_brief_set=_first_value(state, "page_brief_set", "page_briefs"),
         carousel_design_plan=_first_value(state, "carousel_design_plan_v4", "carousel_design_plan"),
     )
+    current_id = state.get("revision_id")
+    if not isinstance(current_id, str) or not current_id.startswith("revision-") or not current_id[9:].isdigit():
+        raise ValueError("v4 revision requires a numeric working revision_id")
+    current_number = state.get("revision", int(current_id[9:]))
+    if type(current_number) is not int or current_number < 1:
+        raise ValueError("v4 revision requires a positive numeric revision")
+    last_number = int(history[-1].revision_id[9:]) if history and history[-1].revision_id.startswith("revision-") and history[-1].revision_id[9:].isdigit() else 0
+    next_number = max(current_number, int(current_id[9:]), last_number) + 1
+    next_id = f"revision-{next_number}"
     event = append_revision_event(
-        request, failures, candidate_id=candidate_id, revision_id=f"revision-{len(history) + 1}",
+        request, failures, candidate_id=candidate_id, revision_id=next_id,
         page_brief_set=_first_value(state, "page_brief_set", "page_briefs"),
         carousel_design_plan=_first_value(state, "carousel_design_plan_v4", "carousel_design_plan"),
     )
+    route = _ROUTE_FOR_LAYER[request.target_layer]
+    if request.permitted_operations in (("REFLOW",), ("REVIEW_AESTHETIC",)):
+        route = "authoring_reviser"
+    elif request.permitted_operations in (("CHANGE_GRAMMAR",), ("RERENDER",)):
+        route = "asset_resolver"
+    patch = {
+        "revision": next_number, "revision_id": next_id, "parent_revision_id": current_id,
+        "prior_revision_id": event.revision_id,
+        "revision_request_v4": request, "revision_history_v4": (*history, event),
+        "revision_invalidation_v4": request.invalidation, "route": route, "visual_route": route,
+        "revision_route": route, "current_node": "V4_REVISION",
+        # Normalized failures are consumed by this derivation; leaving them in
+        # state would mix stale failures with the producing node's next QA
+        # result (run 2026-09-20T1705).
+        "normalized_failures_v4": None,
+    }
+    if request.target_layer == "ASSET":
+        patch["revision_asset_source_v4"] = None
+    if request.permitted_operations == ("CHANGE_GRAMMAR",):
+        patch["revision_grammar_source_v4"] = {
+            "page_brief_set": _first_value(state, "page_brief_set", "page_briefs"),
+            "carousel_design_plan": _first_value(state, "carousel_design_plan_v4", "carousel_design_plan"),
+        }
+    if request.target_layer == "AESTHETIC":
+        from src.schemas.v4.critique import CarouselAestheticEvaluationV4
+        critique = _canonical(_first_value(state, "visual_critique_v4", "visual_critique"), CarouselAestheticEvaluationV4, "visual critique")
+        critique.validate_integrity()
+        manifest = _first_value(state, "render_manifest_v4", "render_manifest")
+        q3 = _first_value(state, "render_qa_result_v4", "render_qa_result")
+        pages = _first_value(state, "page_brief_set", "page_briefs")
+        semantic = _first_value(state, "semantic_content_model", "semantic_model")
+        if (critique.render_manifest_sha256 != manifest.canonical_sha256
+            or critique.render_qa_result_sha256 != q3.canonical_sha256
+            or critique.page_brief_set_sha256 != pages.canonical_sha256
+            or critique.semantic_content_model_sha256 != semantic.canonical_sha256):
+            raise ValueError("aesthetic revision critique is stale")
+        issues = [issue.model_dump(mode="json", exclude={"canonical_sha256"}) for page in critique.pages for issue in page.issues]
+        issues.extend(issue.model_dump(mode="json", exclude={"canonical_sha256"}) for issue in critique.set_evaluation.issues)
+        patch["revision_aesthetic_feedback_v4"] = {
+            "issues": issues[:32],
+            "pages": [page.model_dump(mode="json", exclude={"issues", "canonical_sha256"}) for page in critique.pages],
+            "set_evaluation": critique.set_evaluation.model_dump(mode="json", exclude={"issues", "canonical_sha256"}),
+            "review_feedback": state.get("review_feedback"),
+        }
+    # Capture the independently pinned transaction before clearing the current identity.
+    if "asset_manifest" in request.invalidation.downstream_contracts and request.target_layer != "ASSET":
+        source_result = state.get("asset_resolution_result")
+        source_digest = state.get("asset_resolution_result_sha256_v4")
+        source_paths = state.get("artifact_paths")
+        source_direction = state.get("visual_direction_plan")
+        if all(value is not None for value in (source_result, source_digest, source_paths, source_direction)):
+            from src.nodes.v4.assets import _coerce_plan
+            source_direction = _coerce_plan(source_direction)
+            patch["revision_asset_source_v4"] = {
+                "source_result": source_result, "source_result_sha256": source_digest,
+                "source_paths": source_paths, "source_directives": source_direction.asset_directives,
+            }
+    if state.get("human_review_route_context_v4") is not None:
+        from src.review.v4_decisions import clear_human_review_route_context_v4
+        patch.update(clear_human_review_route_context_v4())
+        patch["review_status"] = None
+    # Apply the invalidation contract to state so no downstream contract
+    # (or its failed QA result) outlives the producing node that will rebuild
+    # it; exactly one failed hard-gate result may ever request a revision.
+    patch.update(_invalidation_clears(request.invalidation))
     if gateway is not None:
         run_id = state.get("run_id")
         if type(run_id) is not str or not run_id:
@@ -287,12 +461,7 @@ def revision_node(
         if not callable(recorder):
             raise ValueError("v4 revision gateway cannot persist durable events")
         recorder(run_id, event)
-    route = _ROUTE_FOR_LAYER[request.target_layer]
-    return {
-        "revision_request_v4": request, "revision_history_v4": (*history, event),
-        "revision_invalidation_v4": request.invalidation, "route": route, "visual_route": route,
-        "revision_route": route, "current_node": "V4_REVISION",
-    }
+    return patch
 
 
 v4_revision_node = revision_node

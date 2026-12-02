@@ -171,7 +171,11 @@ def solve_comparison_grid(context: CompilerContextV4) -> tuple[SceneElement, ...
             )
     support_refs = by_region.get("support", [])
     if support_refs:
-        support_content_bottom = asset_start - 24.0 if context.program.asset_placements else float(CANVAS_HEIGHT_V4 - SAFE_MARGIN_V4)
+        # Run 2026-09-22T0226 (page_5): the registered support region subtracts
+        # the 24px lane gap in BOTH branches; the no-asset content bottom
+        # must too, or the last stacked element overshoots its bound region
+        # (same class as run 47's editorial-hero lane gap).
+        support_content_bottom = asset_start - 24.0 if context.program.asset_placements else float(CANVAS_HEIGHT_V4 - SAFE_MARGIN_V4) - 24.0
         support_content_height = support_content_bottom - support_top
         slot = support_content_height / len(support_refs)
         if slot < 72.0:

@@ -69,6 +69,8 @@ from src.visual_runtime.artifact_identity import ArtifactPaths
 
 
 class AgentStateV4(TypedDict, total=False):
+    content_provider: str
+    review_provider: str
     # --- shared content chain (identical channel names/types as v3) ---
     trends_num: int
     interactive: Optional[bool]
@@ -122,6 +124,15 @@ class AgentStateV4(TypedDict, total=False):
     artifact_paths_v4: Optional[ArtifactPaths]
 
     # --- v4 content boundary ---
+    copy_revised_hashtags_v4: Optional[list[str]]
+    copy_manual_content_budget_v4: Optional[bool]
+    copy_review_history_v4: Optional[tuple]
+    copy_review_round_v4: Optional[int]
+    copy_review_required_v4: bool
+    copy_review_decision_v4: Optional[dict]
+    copy_review_approval_v4: Optional[dict]
+    copy_review_feedback_v4: Optional[str]
+    copy_review_route_v4: Optional[str]
     visible_copy_projection: Optional[Any]
     visible_copy_projection_v4: Optional[Any]
     content_atom_set: Optional[ContentAtomSetV4]
@@ -209,6 +220,13 @@ class AgentStateV4(TypedDict, total=False):
     revision_invalidation_v4: Optional[Any]
     prior_revision_id: Optional[str]
     revision_route: Optional[str]
+    asset_resolution_result_sha256_v4: Optional[str]
+    revision_asset_source_v4: Optional[dict]
+    revision_grammar_source_v4: Optional[dict]
+    revision_aesthetic_feedback_v4: Optional[dict]
+
+    manual_candidate_requested_v4: Optional[bool]
+    manual_review_history_v4: Optional[tuple]
 
     # --- v4 human review boundary ---
     review_workspace: Optional[Any]

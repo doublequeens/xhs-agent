@@ -117,7 +117,7 @@ def raster_bytes(image_format: str) -> bytes:
 
 @pytest.mark.parametrize(
     "adapter_type",
-    [GeminiStructuredVisualModel, GeminiImageGenerationProvider],
+    [GeminiImageGenerationProvider],
 )
 def test_direct_adapter_constructors_reject_model_drift(
     adapter_type: type,
@@ -127,6 +127,18 @@ def test_direct_adapter_constructors_reject_model_drift(
         match="model must be gemini-3.1-flash-image",
     ):
         adapter_type(client=FakeClient(), model="different-image-model")
+
+
+def test_structured_model_accepts_authoring_model_names() -> None:
+    """Run 2026-09-22T1637: the structured text path split onto
+    GEMINI_AUTHORING_MODEL; only image generation keeps the strict visual
+    model contract."""
+    adapter = GeminiStructuredVisualModel(
+        client=FakeClient(), model="gemini-flash-latest"
+    )
+    assert adapter.model == "gemini-flash-latest"
+    with pytest.raises(ValueError, match="non-empty"):
+        GeminiStructuredVisualModel(client=FakeClient(), model="  ")
 
 
 def test_structured_model_sends_local_images_as_typed_byte_parts(
@@ -260,7 +272,7 @@ def test_generation_writes_validated_bytes_and_records_internal_provenance(
     config = call["config"]
     assert config.response_modalities == ["IMAGE"]
     assert config.image_config.aspect_ratio == "3:4"
-    assert config.image_config.image_size == "1K"
+    assert config.image_config.image_size == "2K"
     assert set(generated.internal_provenance) == {
         "provider",
         "model",
@@ -406,3 +418,42 @@ def test_structured_model_does_not_retry_non_transient_error(monkeypatch) -> Non
         )
 
     assert models.calls == 1  # raised immediately, no retry
+
+@pytest.mark.parametrize(("width", "height", "expected"), [
+    (600, 800, "1K"), (1080, 1440, "2K"), (2400, 3200, "4K"),
+])
+def test_factory_selects_smallest_native_size(tmp_path, width, height, expected):
+    from dataclasses import replace
+    from src.visual_ai.factory import get_image_generation_provider
+
+    client = FakeClient(image_response(PNG_BYTES, "image/png"))
+    provider = get_image_generation_provider(client=client)
+    provider.generate(replace(make_request(), width=width, height=height), tmp_path)
+    assert client.models.calls[0]["config"].image_config.image_size == expected
+
+
+def test_factory_rejects_unattainable_dimensions_before_call(tmp_path):
+    from dataclasses import replace
+    from src.visual_ai.factory import get_image_generation_provider
+
+    client = FakeClient()
+    provider = get_image_generation_provider(client=client)
+    with pytest.raises(ValueError):
+        provider.generate(replace(make_request(), width=3600, height=4800), tmp_path)
+    assert client.models.calls == []
+
+
+def test_explicit_ratio_preserves_original_minima_and_rejects_invalid_ratio(tmp_path):
+    from dataclasses import replace
+    from src.visual_ai.factory import get_image_generation_provider
+
+    client = FakeClient(image_response(PNG_BYTES, "image/png"))
+    provider = get_image_generation_provider(client=client)
+    request = replace(make_request(), width=1792, height=2400, aspect_ratio="3:4")
+    provider.generate(request, tmp_path)
+    assert client.models.calls[0]["config"].image_config.image_size == "2K"
+    with pytest.raises(ValueError, match="unsupported Gemini image aspect ratio"):
+        provider.generate(replace(request, aspect_ratio="5:7"), tmp_path)
+    with pytest.raises(ValueError, match="unsupported Gemini image aspect ratio"):
+        provider.generate(replace(request, aspect_ratio=None), tmp_path)
+    assert len(client.models.calls) == 1

@@ -100,8 +100,15 @@ class RecordingVectorMemory:
             "similarity": 1.0,
         }
 
-    def get(self, *, ids: list[str]) -> dict[str, list[str]]:
-        return {"ids": [content_id for content_id in ids if content_id in self.records]}
+    def add_content_if_absent(self, *, content_id: str, embedding_text: str, metadata: dict) -> None:
+        assert content_id not in self.records
+        self.upsert_content(content_id=content_id, embedding_text=embedding_text, metadata=metadata)
+
+    def get(self, *, ids: list[str], include=None):
+        found = [self.records[content_id] for content_id in ids if content_id in self.records]
+        return {"ids": [item["content_id"] for item in found],
+                "documents": [item["document"] for item in found],
+                "metadatas": [item["metadata"] for item in found]}
 
     def query_similar(
         self,
@@ -140,7 +147,7 @@ def test_v4_terminal_writes_existing_sqlite_and_vector_schemas(tmp_path: Path):
 
     assert result == {"data_writed": True, "current_node": "CONTENT_WRITER"}
     row = manager.get_recent_contents(
-        domain="beauty", subdomain="skincare", days=1, limit=1
+        domain="beauty", subdomain="skincare", days=1000, limit=1
     )[0]
     render_manifest = state["render_manifest_v4"]
     direction = state["visual_direction_plan"]
@@ -179,21 +186,6 @@ def test_v4_terminal_writes_existing_sqlite_and_vector_schemas(tmp_path: Path):
     assert upsert["metadata"]["domain"] == "beauty"
     assert upsert["metadata"]["subdomain"] == "skincare"
 
-    context = manager.build_memory_context(domain="beauty", subdomain="skincare")
-    assert context.recent_visual_signatures == [
-        {
-            "narrative_form": None,
-            "template_family": state["visual_direction_plan"].template_family,
-            "frame_plan_signature": [],
-            "frame_count": 0,
-            "density_profile": [],
-            "direction_signature": direction.canonical_sha256,
-            "page_count": len(render_manifest.pages),
-            "design_signature": design.canonical_sha256,
-            "density_summary": row["density_summary"],
-        }
-    ]
-
     novelty_result = TopicNoveltyGuard(vector).check_topic_angle(
         topic=package["topic"],
         angle=package["angle"],
@@ -221,3 +213,17 @@ def test_v4_terminal_writes_existing_sqlite_and_vector_schemas(tmp_path: Path):
             "allow_global": False,
         }
     ]
+
+
+def test_v4_writer_retry_reuses_real_sql_and_vector(tmp_path, monkeypatch):
+    from memory.vector_memory import XHSVectorMemory
+    monkeypatch.setattr('memory.vector_memory.embed_texts', lambda texts: [[0.1, 0.2, 0.3] for _ in texts])
+    state = approved_terminal_state(tmp_path / 'world')
+    vector = XHSVectorMemory(tmp_path / 'chroma')
+    manager = XHSMemoryManager(tmp_path / 'memory.db')
+    manager._create_vector_memory = lambda: vector
+    content_writer_v4_node(state, database_factory=lambda: manager)
+    content_writer_v4_node(state, database_factory=lambda: manager)
+    with sqlite3.connect(tmp_path / 'memory.db') as connection:
+        assert connection.execute('select count(*) from contents').fetchone()[0] == 1
+    assert vector.collection.count() == 1

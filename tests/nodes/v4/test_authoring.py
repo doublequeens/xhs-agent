@@ -103,7 +103,7 @@ def _draft() -> VisualAuthoringDraftV4:
             )
             for index in range(5)
         ),
-        density_curve=("low", "medium", "low", "medium", "low"),
+        density_curve=("medium", "high", "medium", "high", "medium"),
         variation_strategy="alternate compositions",
         continuity_strategy="carry one cue",
         art_direction="clean editorial",
@@ -116,7 +116,7 @@ def _draft() -> VisualAuthoringDraftV4:
             beat_ref=f"beat-{index}",
             fragment_refs=(f"fragment-{index}",),
             visual_priority=(f"fragment-{index}",),
-            density_budget=("low", "medium", "low", "medium", "low")[index],
+            density_budget=("medium", "high", "medium", "high", "medium")[index],
             preferred_compositions=(
                 "editorial_hero" if index % 2 == 0 else "comparison_grid",
             ),

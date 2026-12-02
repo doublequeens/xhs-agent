@@ -55,6 +55,7 @@ def title_ranker_node(state: AgentState) -> AgentState:
 
     llm = get_model()
     winner: TitleWinner | None = None
+    expected_plan = None
     title_rank_json: dict | None = None
     last_error: Exception | None = None
     for attempt in range(_TITLE_RANKER_MAX_RETRIES):
@@ -67,6 +68,21 @@ def title_ranker_node(state: AgentState) -> AgentState:
             print(f"The best title among all drafts is: {title_rank_json['winner']['best_title']}, the core_pain is {title_rank_json['winner']['core_pain']}, the target_group is {title_rank_json['winner']['target_group']}, the angle is {title_rank_json['winner']['angle']}")
             print(f" Why win: {title_rank_json['winner']['why_win']}")
             winner = TitleWinner(**title_rank_json["winner"])
+            # The narrative_plan guard must run INSIDE the repair loop (as in
+            # draft_writer): a model-rewritten plan is repairable feedback,
+            # not a run-killer (run 2026-09-20: rewritten plan crashed the run
+            # on the first attempt because this check lived after the loop).
+            expected_plan = find_narrative_plan(
+                draft_results,
+                topic_id=winner.topic_id,
+                angle_id=winner.angle_id,
+                stage="title_ranker",
+            )
+            require_same_narrative_plan(
+                winner.narrative_plan,
+                expected_plan,
+                stage="title_ranker",
+            )
             break
         except Exception as error:
             last_error = error
@@ -94,22 +110,10 @@ def title_ranker_node(state: AgentState) -> AgentState:
                 )
             )
 
-    if winner is None:
+    if winner is None or expected_plan is None:
         raise RuntimeError(
             f"title ranker produced no winner: {last_error}"
         )
-
-    expected_plan = find_narrative_plan(
-        draft_results,
-        topic_id=winner.topic_id,
-        angle_id=winner.angle_id,
-        stage="title_ranker",
-    )
-    require_same_narrative_plan(
-        winner.narrative_plan,
-        expected_plan,
-        stage="title_ranker",
-    )
 
     return {"title_winner": winner,
            "selected_narrative_plan": expected_plan,

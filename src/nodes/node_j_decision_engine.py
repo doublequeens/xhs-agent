@@ -371,6 +371,22 @@ def _enforce_blocked_r2_decision(decision_output_json, decision_input):
     if not _get_value(compliance_audit, "block_publish", False):
         return decision_output_json
 
+    # Run 2026-09-21T1207: R2(block) -> R1 -> [round ceiling forces R2] ->
+    # R2(block) -> R1 ... oscillated for 75+ minutes. When this blocked R2
+    # itself was reached through the exhausted-R1 ceiling (its input carries
+    # revision_meta.round >= 3), routing back to R1 can never terminate.
+    # The compliance hard gate stays hard: fail the run loudly with the
+    # blocked rules instead of looping or force-passing.
+    revision_meta = _get_value(decision_input, "revision_meta")
+    round_number = _get_value(revision_meta, "round")
+    if type(round_number) is int and round_number >= 3:
+        matched = list(_get_value(compliance_audit, "matched_policy_rules", []) or [])
+        raise ValueError(
+            "R2 compliance blocked publish after the R1 revision budget was "
+            f"exhausted (round {round_number}); content cannot pass the "
+            f"compliance hard gate. matched_policy_rules={matched}"
+        )
+
     blocked_tasks = _build_blocked_r2_tasks(decision_input)
     normalized_input = _get_value(decision_output_json, "normalized_input", {}) or {}
     r1_input = _get_value(normalized_input, "r1_input")

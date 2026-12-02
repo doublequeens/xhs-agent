@@ -130,7 +130,13 @@ def assembler_node(state: AgentState) -> AgentState:
             publish_package_json,
             publish_patch_for_assembler(pending_patch),
         )
+    revised_hashtags = state.get("copy_revised_hashtags_v4")
+    if revised_hashtags is not None:
+        if not isinstance(revised_hashtags, list) or any(not isinstance(tag, str) or not tag.strip() for tag in revised_hashtags):
+            raise ValueError("copy revised hashtags must be a list of nonblank strings")
+        publish_package_json["hashtags"] = list(revised_hashtags)
     publish_package_json = enforce_publish_package_title_length(publish_package_json)
     return {
-        "publish_package": publish_package_json
+        "publish_package": publish_package_json,
+        "copy_revised_hashtags_v4": None,
     }

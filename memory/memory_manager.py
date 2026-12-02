@@ -233,13 +233,18 @@ class XHSMemoryManager:
         return event_id
 
     def save_generated_content(self, record: ContentRecord) -> None:
+        self._save_generated_content(record, insert_only=False)
+
+    def save_generated_content_if_absent(self, record: ContentRecord) -> None:
+        self._save_generated_content(record, insert_only=True)
+
+    def _save_generated_content(self, record: ContentRecord, *, insert_only: bool) -> None:
         """
         在内容生成完成或 Human Review 通过后写入。
         建议：只有 Human Review approved 后才写正式 memory。
         """
         with self.connect() as conn:
-            conn.execute(
-                """
+            sql = """
                 INSERT INTO contents (
                     content_id,
                     status,
@@ -333,7 +338,11 @@ class XHSMemoryManager:
                     design_signature = excluded.design_signature,
                     density_summary = excluded.density_summary,
                     color_summary = excluded.color_summary
-                """,
+                """
+            if insert_only:
+                sql = sql.split("ON CONFLICT(content_id)")[0] + "ON CONFLICT(content_id) DO NOTHING"
+            cursor = conn.execute(
+                sql,
                 (
                     record.content_id,
                     record.status,
@@ -379,6 +388,8 @@ class XHSMemoryManager:
                     json_dumps(record.color_summary),
                 ),
             )
+            if insert_only and cursor.rowcount == 0:
+                return
             _insert_event(
                 conn,
                 f"evt_{uuid.uuid4().hex[:12]}",

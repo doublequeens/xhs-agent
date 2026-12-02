@@ -13,7 +13,7 @@ from src.schemas.v4.revision import (
 from src.visual_design.v4.revisions import append_revision_event, deserialize_revision_state, route_revision, serialize_revision_state
 
 
-def _approved_layout_context():
+def _approved_layout_context(alternative="comparison_grid"):
     from src.nodes.v4.composition import build_layout_program
     from src.nodes.v4.layout import aggregate_layout_plan
     from src.schemas.assets import AssetManifest
@@ -25,7 +25,7 @@ def _approved_layout_context():
 
     atom_set, semantic, page_set, narrative, direction, _compiled = _direction_upstream()
     first_payload = page_set.pages[0].model_dump(mode="python")
-    first_payload["preferred_compositions"] = ("editorial_hero", "comparison_grid")
+    first_payload["preferred_compositions"] = ("editorial_hero", alternative)
     first_payload.pop("canonical_sha256", None)
     first_page = PageBriefV4(**first_payload, canonical_sha256=canonical_sha256_v4(first_payload))
     page_payload = page_set.model_dump(mode="python")
@@ -63,6 +63,7 @@ def _failure(*, page_id: str = "page-9", code: str = "RENDER_OVERFLOW") -> Norma
         "ASSET_DIRECTIVE_MISMATCH": "V4_AUTHORING_QA",
         "COMPOSITION_REPEATED": "V4_AUTHORING_QA",
         "FAMILY_MISMATCH": "V4_AUTHORING_QA",
+        "PAGE_CONTENT_OVERSIZED": "V4_AUTHORING_QA",
         "AESTHETIC_REVIEW_FAILED": "V4_VISUAL_CRITIC",
     }
     fingerprint = FailureFingerprintV4.create(
@@ -191,8 +192,12 @@ def test_history_with_forged_operation_does_not_consume_budget() -> None:
         ("V4_VISUAL_CRITIC", "AESTHETIC_REVIEW_FAILED", "REVIEW_AESTHETIC"),
     ],
 )
-def test_second_identical_nonlayout_failure_never_repeats_operation(node: str, code: str, first_operation: str) -> None:
-    """Would fail if any non-layout layer consumed a second identical slot unchanged."""
+def test_second_identical_nonlayout_failure_gets_documented_second_round(node: str, code: str, first_operation: str) -> None:
+    """Budget contract (2026-09-22 update, user-approved): every layer gets
+    TWO repair rounds per fingerprint — the third occurrence interrupts
+    (graph_v4 docstring wording). Live evidence: authoring outputs need
+    >=3 distinct repair rounds, and the stricter one-round budget killed
+    otherwise-healthy candidates (runs 2026-09-22T1409/T1513)."""
     failure = NormalizedFailureV4.from_fingerprint(
         FailureFingerprintV4.create(
             node=node,
@@ -235,8 +240,27 @@ def test_second_identical_nonlayout_failure_never_repeats_operation(node: str, c
             operation=first_operation,
         )
 
+    second = route_revision(failure, history=(event,), candidate_id="candidate-a", prior_revision_id="revision-1")
+    assert second.permitted_operations == (first_operation,)
+
+    second_event = append_revision_event(
+        second, failure, candidate_id="candidate-a", revision_id="revision-2"
+    ) if code != "COMPOSITION_REPEATED" else RevisionEventV4.create(
+        candidate_id="candidate-a",
+        revision_id="revision-2",
+        prior_revision_id="revision-1",
+        fingerprint=failure.fingerprint,
+        target_layer="AUTHORING",
+        affected_pages=(failure.page_id,),
+        operation=first_operation,
+    )
     with pytest.raises(VisualExecutionInterrupted):
-        route_revision(failure, history=(event,), candidate_id="candidate-a", prior_revision_id="revision-1")
+        route_revision(
+            failure,
+            history=(event, second_event),
+            candidate_id="candidate-a",
+            prior_revision_id="revision-2",
+        )
 
 
 @pytest.mark.parametrize(
@@ -246,9 +270,9 @@ def test_second_identical_nonlayout_failure_never_repeats_operation(node: str, c
         (_failure(code="PAGE_BRIEF_DUTY_EMPTY"), ("page_brief_set", "visual_direction_plan", "authoring_qa_result", "asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
         (_failure(code="ASSET_DIRECTIVE_MISMATCH"), ("asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
         (_failure(code="COMPOSITION_REPEATED"), ("page_brief_set", "visual_direction_plan", "authoring_qa_result", "asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
-        (_failure(code="RENDER_OVERFLOW"), ("carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
-        (_failure(code="RENDER_FONT"), ("render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
-        (_failure(code="AESTHETIC_REVIEW_FAILED"), ("visual_critique", "human_review", "final_policy_attestation")),
+        (_failure(code="RENDER_OVERFLOW"), ("page_brief_set", "visual_direction_plan", "authoring_qa_result", "asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
+        (_failure(code="RENDER_FONT"), ("asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
+        (_failure(code="AESTHETIC_REVIEW_FAILED"), ("page_brief_set", "visual_direction_plan", "authoring_qa_result", "asset_manifest", "carousel_design_plan", "design_plan_qa_result", "render_manifest", "render_qa_result", "visual_critique", "human_review", "final_policy_attestation")),
     ],
 )
 def test_layer_aware_invalidation_matrix(failure: NormalizedFailureV4, contracts: tuple[str, ...]) -> None:
@@ -390,3 +414,44 @@ def test_composition_grammar_change_requires_same_approved_context() -> None:
     )
     assert request.permitted_operations == ("CHANGE_GRAMMAR",)
     assert request.approved_grammar_alternatives[0].grammar_id == "comparison_grid"
+
+
+def test_page_content_oversized_routes_to_authoring_repaginate() -> None:
+    """Regression for run xhs_conversation_20260920T070325 (interrupted at
+    V4_VISUAL_AUTHORING): commit 97ec5a7 added PAGE_CONTENT_OVERSIZED to the
+    AuthoringIssueCodeV4 vocabulary and Q1 emits it precisely so oversize
+    pages become an actionable REPAGINATE revision, but the router's
+    _AUTHORING_CODES set was never updated, so the code crashed
+    layer_for_failure_code with "unknown v4 revision failure code"."""
+    from src.visual_design.v4.revisions import layer_for_failure_code
+
+    assert (
+        layer_for_failure_code("PAGE_CONTENT_OVERSIZED", node="V4_AUTHORING_QA")
+        == "AUTHORING"
+    )
+
+    request = route_revision(
+        _failure(page_id="page-04", code="PAGE_CONTENT_OVERSIZED"),
+        history=(),
+        candidate_id="candidate-a",
+        prior_revision_id=None,
+    )
+
+    assert request.target_layer == "AUTHORING"
+    assert request.permitted_operations == ("REPAGINATE",)
+
+
+def test_every_schema_failure_code_has_a_revision_layer() -> None:
+    """Drift-proof invariant: every (node, code) pair legal in the revision
+    schema vocabulary must map to a router layer. The schema validates
+    fingerprints against _NODE_FAILURE_CODES_V4, so any code missing from the
+    router's layer sets would pass fingerprint validation and then crash the
+    run mid-revision (see PAGE_CONTENT_OVERSIZED, run 2026-09-20)."""
+    from src.schemas.v4.revision import _NODE_FAILURE_CODES_V4
+    from src.visual_design.v4.revisions import _LAYER_ORDER, layer_for_failure_code
+
+    for node, codes in sorted(_NODE_FAILURE_CODES_V4.items()):
+        for code in sorted(codes):
+            assert layer_for_failure_code(code, node=node) in _LAYER_ORDER, (
+                f"{code} (legal at {node}) has no revision layer"
+            )

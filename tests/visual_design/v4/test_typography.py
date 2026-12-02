@@ -225,3 +225,34 @@ def test_measurement_records_ink_bearings_and_font_metrics() -> None:
     assert measurement.ink_top_px <= measurement.ink_bottom_px
     assert measurement.ascent_px > 0
     assert measurement.descent_px >= 0
+
+
+def test_wrapping_caps_graphemes_per_line_at_policy_lane_bound() -> None:
+    """Run 2026-09-21T1328 (page_8): ink-width wrapping packs pure-CJK lines
+    to ~880/0.86em graphemes, but Q2's line-length metric bounds a line at
+    graphemes x font_size <= lane — a combination pure CJK can never satisfy,
+    so a 58-char closing CTA was unplaceable at every font size and exhausted
+    the revision budget. The wrapper must cap graphemes per line at
+    floor(lane / font_size) so every line satisfies BOTH the ink lane and
+    the source-derived policy bound by construction."""
+    text = (
+        "截图保存这张3步卡，下次起床看到压痕，直接按“第0分钟发现→第5分钟完成三步"
+        "→第6分钟检查”走一遍，不用现场想顺序。"
+    )
+    measurement = measure_text_v4(
+        text,
+        family="pink_red",
+        role="body",
+        font_size_px=24,
+        max_width_px=880.0,
+        line_height=1.25,
+    )
+    cap = int(880.0 // 24)
+    assert cap == 36
+    assert all(count <= cap for count in measurement.line_grapheme_counts), (
+        measurement.line_grapheme_counts
+    )
+    # The policy bound now holds for every line by construction.
+    assert max(measurement.line_grapheme_counts) * 24 <= 880.0
+    # And the ink lane still holds.
+    assert max(measurement.line_widths_px) <= 880.0

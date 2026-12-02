@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -1183,23 +1184,14 @@ def _state_patch(
         # never publish a caller/request supplied ``revision_request_v4`` key.
         patch.update(
             _state_clears(
-                "visual_critique", "visual_critique_v4", "revision_request", "review_feedback",
+                "revision_request", "review_feedback",
             )
         )
         patch["review_feedback"] = decision.rationale
     elif route == "asset_resolver":
-        patch.update(
-            _state_clears(
-                "asset_manifest", "asset_resolution_result", "asset_transaction_evidence",
-                "asset_manifest_v4", "asset_resolution_result_v4", "assets",
-                "unresolved_optional_assets", "carousel_design_plan", "carousel_design_plan_v4",
-                "layout_programs", "composition_plan", "design_metrics_qa_result",
-                "design_plan_qa_result", "design_plan_qa_result_v4", "render_manifest",
-                "render_manifest_v4", "render_qa_result", "render_qa_result_v4",
-                "visual_critique", "visual_critique_v4", "revision_request",
-                "revision_request_v4", "review_feedback",
-            )
-        )
+        # Preserve verified inputs until the graph bridge derives a fresh
+        # ASSET revision and atomically invalidates the old identity.
+        patch.update(_state_clears("revision_request", "revision_request_v4", "review_feedback"))
         patch["review_feedback"] = decision.rationale
     else:
         from src.nodes.v4.content import invalidate_visible_copy_artifacts
@@ -1222,6 +1214,14 @@ def _state_patch(
             publish_package=dict(edited_package),
             r2_input_v4=dict(edited_package),
             review_feedback=decision.rationale,
+            # The seam clears stale route evidence. Restore only this freshly
+            # verified decision's route so the graph can re-enter R2 safely.
+            human_review_route_context_v4=route_context,
+            human_review_route_evidence_v4=route_evidence,
+            route=route,
+            review_route=route,
+            visual_route=route,
+            review_status="needs_r2_recheck",
         )
     return patch
 
@@ -1289,6 +1289,7 @@ def submit_human_review_intent(
     clock: Callable[[], object] | None = None,
     decision_id_factory: Callable[[], str] | None = None,
     current_package: Mapping[str, Any] | None = None,
+    manual_candidate: bool = False,
 ) -> HumanReviewActionResultV4:
     """Derive, append and immediately verify one terminal human action."""
 
@@ -1329,7 +1330,7 @@ def submit_human_review_intent(
             "persisted review intent differs from the validated submission"
         )
     failures = _normalized_failures(parsed_intent, inputs, assets)
-    request = _revision_request(failures, inputs, history)
+    request = _revision_request(failures, inputs, () if manual_candidate and parsed_intent.action == "REQUEST_REVISION" else history)
     raw = _canonical_decision_bytes(decision)
     _append_decision_record(inputs.artifact_paths, raw)
     reference = HumanReviewDecisionReferenceV4.create(
@@ -1385,6 +1386,31 @@ def submit_human_review_intent(
     )
 
 
+def resume_identical_terminal_intent(workspace, inputs, intent, *, revision_history=(), current_package=None, manual_candidate=False):
+    """Reuse a completed record only after an identical fresh explicit intent."""
+    paths = revalidate_artifact_paths(workspace.artifact_paths)
+    with _lease_context(_open_absolute_directory(paths.revision_root, create=False)) as lease:
+        try:
+            os.stat(_DECISION_RECORD, dir_fd=lease.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        snapshot = read_verified_artifact_snapshot_at(lease.fd, (_DECISION_RECORD,), None)
+        lease.assert_intact()
+    sealed = _read_sealed_review_intent(workspace)
+    if _intent(intent) != sealed:
+        raise HumanReviewDecisionError("fresh terminal intent differs from sealed decision")
+    decision = _revalidate_review_model(json.loads(snapshot.raw), HumanReviewDecisionV4, "terminal decision record")
+    if snapshot.raw != _canonical_decision_bytes(decision):
+        raise HumanReviewDecisionError("terminal decision record is non-canonical")
+    reference = HumanReviewDecisionReferenceV4.create(
+        run_id=decision.run_id, candidate_id=decision.candidate_id, revision_id=decision.revision_id,
+        decision_id=decision.decision_id, workspace_reference_sha256=workspace.reference.canonical_sha256,
+        decision_raw_sha256=snapshot.sha256, decision_canonical_sha256=decision.canonical_sha256,
+    )
+    return resume_human_review_decision(workspace, inputs, reference, revision_history=revision_history,
+                                        current_package=current_package, manual_candidate=manual_candidate)
+
+
 def resume_human_review_decision(
     workspace: ReviewWorkspaceV4,
     inputs: ReviewWorkspaceInputsV4,
@@ -1392,6 +1418,7 @@ def resume_human_review_decision(
     *,
     revision_history: tuple[RevisionEventV4, ...] = (),
     current_package: Mapping[str, Any] | None = None,
+    manual_candidate: bool = False,
 ) -> HumanReviewActionResultV4:
     """Resume from one externally referenced, already appended decision.
 
@@ -1424,7 +1451,7 @@ def resume_human_review_decision(
     )
     _, assets = _workspace_source(workspace, inputs)
     failures = _normalized_failures(intent, inputs, assets)
-    request = _revision_request(failures, inputs, revision_history)
+    request = _revision_request(failures, inputs, () if manual_candidate and intent.action == "REQUEST_REVISION" else revision_history)
     route = _action_route(checked.action)
     route_context = _build_route_context(
         checked,
