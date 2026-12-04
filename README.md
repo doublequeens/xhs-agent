@@ -4,6 +4,10 @@
 
 当前账号正式定位是 `beauty/skincare`。代码也支持 `wellness` 和 `healthy_lifestyle`，但它们只是技术上的扩展 domain，不是当前账号的同等内容主线。项目不会自动登录、上传或发布到小红书。
 
+## 本地图文编辑与排版
+
+从一篇完整文章开始运行 `python -m src.editorial.cli --article article.txt --out outputs/review/my-article`。该独立入口让 Gemini 看参考图、编写手机端文案并设计每页，Chromium 使用本地字体成图，产物和审稿意见写入本地目录。原有 `python main.py` 仍进入生产工作流。运行环境、三组示例、人工确认文案与 2× 重绘见[编辑图文使用说明](examples/editorial/README.md)。
+
 ## 能力与边界
 
 - 根据 domain、subdomain 和 focus keyword 生成面向明确人群的内容选题。

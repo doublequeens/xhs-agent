@@ -19,3 +19,4 @@ tavily-python
 openpyxl
 playwright
 regex
+fonttools>=4.0
