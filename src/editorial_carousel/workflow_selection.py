@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from src.run_registry import (
     AgentRun,
+    EDITORIAL_VERSION,
     RunMode,
     RunRegistryError,
     WORKFLOW_VERSIONS,
@@ -55,7 +56,7 @@ def select_workflow_context(
     existing = registry.get_by_thread_id(thread_id)
     if existing is None:
         return WorkflowContext(
-            workflow_version=requested_version or "llm_scene_v4",
+            workflow_version=requested_version or EDITORIAL_VERSION,
             run_mode=run_mode or "production",
         )
 
@@ -84,9 +85,15 @@ def build_graph_for_context(
     *,
     v3_factory: GraphFactory | None = None,
     v4_factory: GraphFactory,
+    editorial_factory: GraphFactory | None = None,
 ) -> object:
     """Build exactly one graph for a previously selected context."""
 
+    if context.workflow_version == EDITORIAL_VERSION:
+        if editorial_factory is None:
+            from src.editorial.production_graph import create_editorial_graph
+            editorial_factory = create_editorial_graph
+        return editorial_factory()
     if context.workflow_version == "llm_scene_v4":
         return v4_factory()
     raise RunRegistryError(

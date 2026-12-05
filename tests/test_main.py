@@ -1049,7 +1049,7 @@ def test_main_initial_state_defaults_to_interactive(monkeypatch, tmp_path):
             return iter(())
 
     monkeypatch.setattr(main, "XHSMemoryManager", FakeMemoryManager)
-    monkeypatch.setattr(main, "_create_v4_graph", lambda: FakeGraph())
+    monkeypatch.setattr(main, "_create_editorial_graph", lambda: FakeGraph())
     monkeypatch.setattr(main, "RUN_REGISTRY_PATH", tmp_path / "agent_runs.sqlite")
 
     def fake_load_versioned_run(graph, config, initial_state, **_kwargs):
@@ -1066,7 +1066,7 @@ def test_main_initial_state_defaults_to_interactive(monkeypatch, tmp_path):
     assert captured["initial_state"]["visual_direction_plan"] is None
     assert captured["initial_state"]["asset_manifest"] is None
     assert captured["initial_state"]["render_manifest"] is None
-    assert captured["initial_state"]["editorial_workflow_version"] == "llm_scene_v4"
+    assert captured["initial_state"]["editorial_workflow_version"] == "editorial_carousel_v1"
     assert (
         captured["initial_state"]["creator_profile"].profile_id
         == "commuting_beauty_women_v1"
@@ -1161,7 +1161,7 @@ def test_disable_new_runs_blocks_interactive_new_without_registry_mutation(monke
     monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
     monkeypatch.setattr(main, "build_thread_id", lambda *_args, **_kwargs: pytest.fail("kill switch must run before thread-id generation"))
 
-    with pytest.raises(RunRegistryError, match="new v4 runs are disabled"):
+    with pytest.raises(RunRegistryError, match="new production runs are disabled"):
         main.select_run(
             registry,
             main.parse_cli_args([]),
@@ -1177,7 +1177,7 @@ def test_disable_new_runs_blocks_no_resumable_fallback_without_registry_mutation
     monkeypatch.setenv("XHS_AGENT_DISABLE_NEW_RUNS", "1")
     monkeypatch.setattr(main, "build_thread_id", lambda *_args, **_kwargs: pytest.fail("kill switch must run before thread-id generation"))
 
-    with pytest.raises(RunRegistryError, match="new v4 runs are disabled"):
+    with pytest.raises(RunRegistryError, match="new production runs are disabled"):
         main.select_run(registry, main.parse_cli_args([]))
 
     assert registry.list_recent(20) == []
@@ -2361,9 +2361,9 @@ def test_select_waiting_run_without_reference(monkeypatch, tmp_path):
     assert main.select_run(registry, main.parse_cli_args(['--resume', run.thread_id])) == ('waiting', False)
 
 
-def test_copy_review_required_on_new_initial_state(monkeypatch):
+def test_copy_review_required_on_v4_initial_state(monkeypatch):
     main = _load_main(monkeypatch)
-    assert main.create_initial_state(main.parse_cli_args(['--new']))['copy_review_required_v4'] is True
+    assert main.create_initial_state(main.parse_cli_args(['--new']), workflow_version='llm_scene_v4')['copy_review_required_v4'] is True
 
 
 @pytest.mark.parametrize("cancel_error", [EOFError, KeyboardInterrupt])

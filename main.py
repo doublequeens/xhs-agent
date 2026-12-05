@@ -37,6 +37,8 @@ from src.publishing.artifacts import (
 from src.run_registry import (
     AgentRun,
     WORKFLOW_VERSIONS,
+    PRODUCTION_VERSIONS,
+    EDITORIAL_VERSION,
     EXECUTION_TO_LEGACY_STATUS,
     LEGACY_STATUS_TO_EXECUTION,
     RunRegistry,
@@ -57,7 +59,7 @@ _LEGACY_DOMAIN_HYDRATION_WARNED = False
 
 
 def new_runs_enabled(environ: Mapping[str, str]) -> bool:
-    """Return whether creating a new v4 run is currently allowed.
+    """Return whether creating a new production run is currently allowed.
 
     The emergency stop is deliberately strict: only the documented values are
     accepted, and an invalid value fails closed before any new-run identity or
@@ -73,8 +75,14 @@ def new_runs_enabled(environ: Mapping[str, str]) -> bool:
 def _require_new_runs_enabled() -> None:
     if not new_runs_enabled(os.environ):
         raise RunRegistryError(
-            "new v4 runs are disabled by XHS_AGENT_DISABLE_NEW_RUNS=1"
+            "new production runs are disabled by XHS_AGENT_DISABLE_NEW_RUNS=1"
         )
+
+
+def _create_editorial_graph():
+    from src.editorial.production_graph import create_editorial_graph
+
+    return create_editorial_graph()
 
 
 def _create_v4_graph():
@@ -202,7 +210,7 @@ def load_versioned_run(
     effective_initial_state = {} if initial_state is None else initial_state
     if workflow_version == "llm_scene_v3":
         return load_run_state(graph, effective_config, effective_initial_state)
-    if workflow_version in ("llm_scene_v4", "llm_scene_v5"):
+    if workflow_version in (*PRODUCTION_VERSIONS, "llm_scene_v5"):
         # Both carry authoritative graph state read directly, no v3 migration.
         current_state = graph.get_state(effective_config)
         run_input = None if current_state.values else effective_initial_state
@@ -372,6 +380,9 @@ def validate_provider_credentials(content_provider: str, review_provider: str) -
 
 def validate_terminal_review_credentials(kind, answer, providers):
     """Check only models the selected terminal action immediately resumes."""
+    if kind == "article_revision":
+        _validate_model_credentials(providers, include_visual=True)
+        return
     if kind == "v4_human_review" and answer == "YES":
         return
     if kind == "v4_copy_review" and answer == "NO":
@@ -380,7 +391,7 @@ def validate_terminal_review_credentials(kind, answer, providers):
         _validate_model_credentials((), include_visual=True)
 
 
-def create_initial_state(args: argparse.Namespace, *, workflow_version: str = "llm_scene_v4") -> dict:
+def create_initial_state(args: argparse.Namespace, *, workflow_version: str = EDITORIAL_VERSION) -> dict:
     return {
         "content_provider": validate_provider(getattr(args, "provider", None) or "glm"),
         "review_provider": validate_provider(getattr(args, "review_provider", None) or "deepseek"),
@@ -479,7 +490,7 @@ def _update_run_lifecycle(
     run = registry.get_by_thread_id(thread_id)
     if run is None:
         raise RunRegistryError(f"unknown thread ID: {thread_id}")
-    if run.workflow_version == "llm_scene_v4":
+    if run.workflow_version in PRODUCTION_VERSIONS:
         if execution_state is None:
             if status is None:
                 raise ValueError("v4 lifecycle update requires execution_state")
@@ -508,10 +519,10 @@ def _is_missing_selected_v4_graph(error: BaseException) -> bool:
 def _prepare_run_for_resume(registry: RunRegistry, run: AgentRun) -> AgentRun:
     """Validate an explicitly selected run without mutating its lifecycle."""
 
-    if run.workflow_version != "llm_scene_v4":
+    if run.workflow_version not in PRODUCTION_VERSIONS:
         raise RunRegistryError(
             "unsupported production workflow_version="
-            f"{run.workflow_version!r}; normal CLI resume supports only llm_scene_v4 production"
+            f"{run.workflow_version!r}; normal CLI resume supports only editorial_carousel_v1 and llm_scene_v4 production"
         )
     if run.run_mode != "production":
         raise RunRegistryError("only v4 production runs can be resumed by the normal CLI")
@@ -532,7 +543,7 @@ def _mark_loaded_run_running(
     run = registry.get_by_thread_id(thread_id)
     if run is None:
         raise RunRegistryError(f"unknown thread ID: {thread_id}")
-    if run.workflow_version == "llm_scene_v4":
+    if run.workflow_version in PRODUCTION_VERSIONS:
         state = (
             "WAITING_HUMAN"
             if run.execution_state == "WAITING_HUMAN"
@@ -562,7 +573,7 @@ def _record_publish_export_failure(
     run = registry.get_by_thread_id(thread_id)
     if run is None:
         raise RunRegistryError(f"unknown thread ID: {thread_id}")
-    if run.workflow_version == "llm_scene_v4":
+    if run.workflow_version in PRODUCTION_VERSIONS:
         return _update_run_lifecycle(
             registry,
             thread_id,
@@ -583,18 +594,18 @@ def _print_run_choices(runs: list[AgentRun], output_fn=print) -> None:
     output_fn("输入任务编号恢复；输入 n 新建任务；输入 q 退出。")
 
 
-def create_new_v4_run(
+def create_new_production_run(
     registry: RunRegistry,
     *,
     thread_id: str,
     focus_keyword: str | None,
     run_mode: RunMode = "production",
-    workflow_version: WorkflowVersion = "llm_scene_v4",
+    workflow_version: WorkflowVersion = EDITORIAL_VERSION,
 ) -> AgentRun:
     """Persist a new run identity before selecting or constructing its graph."""
 
     _require_new_runs_enabled()
-    if workflow_version != "llm_scene_v4" or run_mode != "production":
+    if workflow_version not in PRODUCTION_VERSIONS or run_mode != "production":
         raise RunRegistryError("v5 production is unsupported by the normal CLI")
     if os.environ.get("XHS_V5_SHADOW") == "1" or os.environ.get("XHS_V5_SHADOW_WORKFLOW"):
         raise RunRegistryError("v5 experiment selection is unsupported for new production runs")
@@ -607,15 +618,23 @@ def create_new_v4_run(
     )
 
 
+def create_new_v4_run(registry, *, thread_id, focus_keyword, run_mode="production", workflow_version="llm_scene_v4"):
+    """Retain the explicit v4 API for existing integration and recovery callers."""
+    if workflow_version != "llm_scene_v4":
+        raise RunRegistryError("expected llm_scene_v4 production")
+    return create_new_production_run(registry, thread_id=thread_id, focus_keyword=focus_keyword,
+                                     run_mode=run_mode, workflow_version=workflow_version)
+
+
 def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, output_fn=print):
     if args.new:
         _require_new_runs_enabled()
         thread_id = build_thread_id(None)
-        create_new_v4_run(
+        create_new_production_run(
             registry,
             thread_id=thread_id,
             focus_keyword=args.focus_keyword,
-            workflow_version="llm_scene_v4",
+            workflow_version=EDITORIAL_VERSION,
         )
         return thread_id, True
     if args.thread_id:
@@ -623,7 +642,7 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
         if existing is None:
             raise RunRegistryError(
                 f"old checkpoint {args.thread_id!r} is unsupported; remove it and "
-                "create a new llm_scene_v4 run"
+                "create a new editorial_carousel_v1 run"
             )
         _prepare_run_for_resume(registry, existing)
         return args.thread_id, False
@@ -633,19 +652,17 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
             run = registry.get_by_run_id(int(args.resume))
         if run is None:
             raise RunRegistryError(f"找不到要恢复的任务：{args.resume}")
-        if run.workflow_version != "llm_scene_v4" or run.run_mode != "production":
-            _prepare_run_for_resume(registry, run)
         _prepare_run_for_resume(registry, run)
         return run.thread_id, False
     runs = registry.list_resumable()
     if not runs:
         _require_new_runs_enabled()
         thread_id = build_thread_id(None)
-        create_new_v4_run(
+        create_new_production_run(
             registry,
             thread_id=thread_id,
             focus_keyword=args.focus_keyword,
-            workflow_version="llm_scene_v4",
+            workflow_version=EDITORIAL_VERSION,
         )
         return thread_id, True
     _print_run_choices(runs, output_fn)
@@ -654,11 +671,11 @@ def select_run(registry: RunRegistry, args: argparse.Namespace, input_fn=input, 
         if choice == "n":
             _require_new_runs_enabled()
             thread_id = build_thread_id(None)
-            create_new_v4_run(
+            create_new_production_run(
                 registry,
                 thread_id=thread_id,
                 focus_keyword=args.focus_keyword,
-                workflow_version="llm_scene_v4",
+                workflow_version=EDITORIAL_VERSION,
             )
             return thread_id, True
         if choice == "q":
@@ -1171,6 +1188,13 @@ def export_completed_publish_package(graph, config) -> bool:
         return False
     completed_state = graph.get_state(config)
     values = completed_state.values if completed_state is not None else None
+    if isinstance(values, Mapping) and values.get("workflow_version") == EDITORIAL_VERSION:
+        if completed_state.next or not values.get("data_writed"):
+            return False
+        from src.editorial.production_export import export_editorial
+        destination = export_editorial(values)
+        print(f"已生成本地发布包：{destination}")
+        return True
     if isinstance(values, Mapping) and "final_policy_attestation_v4" in values:
         from src.publishing.v4_artifacts import export_v4_publish_package
 
@@ -1294,6 +1318,8 @@ def stream_graph_until_stop(
                         if not isinstance(payload, dict):
                             raise ValueError("Interrupt payload must be a dict.")
                         break
+                    if review_input_state is not None and key in ("copy_approval", "layout_approval", "final_approval"):
+                        review_input_state["bound"] = False
                     if review_input_state is not None and key in {"copy_review", "human_review"}:
                         review_input_state["bound"] = False
                     print(f"Finished processing node: {key}")
@@ -1315,7 +1341,15 @@ def stream_graph_until_stop(
         if review_input_state is not None:
             review_input_state["bound"] = True
         kind = payload.get("kind")
-        if kind in {"v4_copy_review", "v4_human_review"}:
+        if kind == "editorial_review":
+            from src.editorial.production_review import terminal_decision
+            response = terminal_decision(
+                graph.get_state(config).values, payload, input_fn, output_fn,
+                sys.stdin.isatty() if interactive is None else interactive, credential_preflight,
+            )
+            if response is None:
+                return None
+        elif kind in {"v4_copy_review", "v4_human_review"}:
             state = graph.get_state(config).values
             response = collect_v4_terminal_review(
                 state, kind, input_fn=input_fn, output_fn=output_fn,
@@ -1394,15 +1428,16 @@ def main():
         if persisted_run is None:
             raise RunRegistryError(
                 f"old checkpoint {thread_id!r} is unsupported; remove it and "
-                "create a new llm_scene_v4 run"
+                "create a new editorial_carousel_v1 run"
             )
         graph = build_graph_for_run(
             persisted_run,
-            {"llm_scene_v4": _create_v4_graph, "llm_scene_v5": _create_v5_graph},
+            {EDITORIAL_VERSION: _create_editorial_graph, "llm_scene_v4": _create_v4_graph, "llm_scene_v5": _create_v5_graph},
         )
         graph_ready = True
 
         initial_state = create_initial_state(args, workflow_version=workflow_context.workflow_version)
+        initial_state["run_started_at"] = persisted_run.created_at
         initial_state["run_output_dir"] = _resolve_run_output_dir(thread_id)
         initial_state.update(
             {
@@ -1435,6 +1470,10 @@ def main():
         waiting_human = (
             workflow_context.workflow_version == "llm_scene_v4"
             and tuple(current_state.next) in (("human_review",), ("copy_review",))
+        )
+        waiting_human = waiting_human or (
+            workflow_context.workflow_version == EDITORIAL_VERSION
+            and tuple(current_state.next) in (("copy_approval",), ("layout_approval",), ("final_approval",))
         )
         if args.review_reference:
             if tuple(current_state.next) != ("human_review",) or args.resume in (None, ""):
@@ -1557,7 +1596,7 @@ def main():
             try:
                 run = registry.get_by_thread_id(thread_id)
                 if run is not None:
-                    if run.workflow_version == "llm_scene_v4":
+                    if run.workflow_version in PRODUCTION_VERSIONS:
                         review_input_failure = (
                             checkpoint_loaded and review_input_state["bound"]
                         )

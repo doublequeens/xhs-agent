@@ -88,10 +88,10 @@ def test_existing_run_mode_mismatch_is_rejected_before_graph_access(registry):
         )
 
 
-def test_missing_thread_defaults_to_v4_production_without_mutating_registry(registry):
+def test_missing_thread_defaults_to_editorial_production_without_mutating_registry(registry):
     context = select_workflow_context(registry, "old-checkpoint", None, None)
 
-    assert context == WorkflowContext("llm_scene_v4", "production")
+    assert context == WorkflowContext("editorial_carousel_v1", "production")
     assert registry.get_by_thread_id("old-checkpoint") is None
 
 

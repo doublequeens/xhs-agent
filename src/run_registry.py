@@ -9,7 +9,9 @@ from typing import Literal, cast
 RunStatus = Literal["running", "interrupted", "awaiting_review", "completed"]
 RUN_STATUSES = ("running", "interrupted", "awaiting_review", "completed")
 RESUMABLE_STATUSES = ("running", "interrupted", "awaiting_review")
-WorkflowVersion = Literal["llm_scene_v3", "llm_scene_v4", "llm_scene_v5"]
+EDITORIAL_VERSION = "editorial_carousel_v1"
+PRODUCTION_VERSIONS = (EDITORIAL_VERSION, "llm_scene_v4")
+WorkflowVersion = Literal["llm_scene_v3", "llm_scene_v4", "llm_scene_v5", "editorial_carousel_v1"]
 RunMode = Literal["production", "shadow"]
 ExecutionState = Literal[
     "RUNNING",
@@ -19,7 +21,7 @@ ExecutionState = Literal[
     "FAILED_FATAL",
     "COMPLETED",
 ]
-WORKFLOW_VERSIONS = ("llm_scene_v3", "llm_scene_v4", "llm_scene_v5")
+WORKFLOW_VERSIONS = ("llm_scene_v3", "llm_scene_v4", "llm_scene_v5", EDITORIAL_VERSION)
 RUN_MODES = ("production", "shadow")
 EXECUTION_STATES = (
     "RUNNING",
@@ -263,10 +265,10 @@ class RunRegistry:
         return self._list_runs(
             """
             SELECT * FROM agent_runs
-            WHERE workflow_version = ? AND run_mode = ? AND execution_state IN (?, ?, ?)
+            WHERE workflow_version IN (?, ?) AND run_mode = ? AND execution_state IN (?, ?, ?)
             ORDER BY updated_at DESC, run_id DESC
             """,
-            ("llm_scene_v4", "production", *V4_RESUMABLE_EXECUTION_STATES),
+            (*PRODUCTION_VERSIONS, "production", *V4_RESUMABLE_EXECUTION_STATES),
             limit,
         )
 
@@ -549,7 +551,7 @@ class RunRegistry:
             )
         if status_supplied:
             status_value = cast(RunStatus, status)
-            if existing.workflow_version == "llm_scene_v4":
+            if existing.workflow_version in PRODUCTION_VERSIONS:
                 if status_value != existing.status:
                     raise RunRegistryError(
                         "v4 status-only transition requires execution_state"
